@@ -1,0 +1,132 @@
+name: Daily Facebook Page Autoposter
+
+on:
+  schedule:
+    # 14:05 UTC = 7:05 PM PKT (UTC+5) every day
+    - cron: "5 14 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to run (publish, generate, or prepare)"
+        required: false
+        default: "publish"
+        type: choice
+        options:
+          - "publish"
+          - "generate"
+          - "prepare"
+      dry_run:
+        description: "Validate without posting"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+      target_id:
+        description: "Optional specific FB post id to publish immediately"
+        required: false
+        default: ""
+        type: string
+      topic_hint:
+        description: "Optional topic hint when generating an AI post"
+        required: false
+        default: ""
+        type: string
+      source_srt:
+        description: "Optional Reel .srt filename or __AUTO_TODAY__"
+        required: false
+        default: ""
+        type: string
+      auto_approve_if_not_rejected:
+        description: "Auto-approve at 7:05 PM PKT unless rejected"
+        required: false
+        default: "false"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  facebook-page-post:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Social Autoposter repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Pillow for educational poster compositing
+        run: pip install pillow
+
+      - name: Snapshot initial FB queue state before running
+        run: |
+          if [ -f fb_queue_state.json ]; then
+            cp fb_queue_state.json /tmp/fb_base_state.json
+          else
+            echo '{"items":[]}' > /tmp/fb_base_state.json
+          fi
+
+      - name: Run Facebook Page post generator / publisher
+        env:
+          IG_USER_ID: ${{ secrets.IG_USER_ID }}
+          IG_PAGE_ID: ${{ secrets.IG_PAGE_ID }}
+          IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
+          IG_API_VERSION: ${{ secrets.IG_API_VERSION || 'v27.0' }}
+          AIINST_API_URL: ${{ secrets.AIINST_API_URL }}
+          AIINST_INSTANCE_ID: ${{ secrets.AIINST_INSTANCE_ID }}
+          AIINST_API_KEY: ${{ secrets.AIINST_API_KEY }}
+          AIINST_FB_INSTANCE_ID: ${{ secrets.AIINST_FB_INSTANCE_ID }}
+          AIINST_FB_API_KEY: ${{ secrets.AIINST_FB_API_KEY }}
+          POLLINATIONS_API_KEY: ${{ secrets.POLLINATIONS_API_KEY }}
+          POLLINATIONS_MODEL: ${{ vars.POLLINATIONS_MODEL || 'zimage' }}
+          BRAND_NAME: ${{ secrets.BRAND_NAME || 'Your Brand' }}
+          BRAND_HANDLE: ${{ secrets.BRAND_HANDLE || '@yourbrand' }}
+          BRAND_TAGLINE: ${{ secrets.BRAND_TAGLINE || 'Practical AI, code & automation.' }}
+          FB_ACTION: ${{ inputs.action || 'publish' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          TARGET_POST_ID: ${{ inputs.target_id || '' }}
+          FB_TOPIC_HINT: ${{ inputs.topic_hint || '' }}
+          FB_SOURCE_SRT: ${{ inputs.source_srt || '' }}
+          FB_AUTO_APPROVE: ${{ inputs.auto_approve_if_not_rejected || 'false' }}
+        run: python fb_autoposter.py
+
+      - name: Save generated FB posts & status back to repo (conflict-safe)
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ ! -f fb_queue_state.json ] && [ ! -d fb_posts ]; then
+            echo "Nothing to save."
+            exit 0
+          fi
+          cp fb_queue_state.json /tmp/fb_ours_state.json 2>/dev/null || echo '{"items":[]}' > /tmp/fb_ours_state.json
+          mkdir -p /tmp/fb_new_posts
+          cp -r fb_posts/. /tmp/fb_new_posts/ 2>/dev/null || true
+
+          for attempt in 1 2 3; do
+            git fetch origin main
+            git reset --hard origin/main
+            mkdir -p fb_posts
+            cp -rn /tmp/fb_new_posts/. fb_posts/ 2>/dev/null || true
+            python fb_autoposter.py --merge /tmp/fb_base_state.json /tmp/fb_ours_state.json
+            for f in fb_queue_state.json fb_published_history.json fb_posts; do
+              if [ -e "$f" ]; then
+                git add "$f"
+              fi
+            done
+            if git diff --cached --quiet; then
+              echo "No changes to Facebook queue; nothing to commit."
+              exit 0
+            fi
+            git commit -m "chore(fb): update Facebook Page posts queue [skip ci]"
+            if git push origin main; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Failed to push after retries."
+          exit 1

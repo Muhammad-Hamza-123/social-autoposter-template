@@ -1,0 +1,1039 @@
+"""Self-contained Instagram Reels autoposter, approval queue & aiinst.dev caption generator."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+
+REELS_HOME = Path(__file__).resolve().parent
+DEFAULT_API_VERSION = "v27.0"
+DEFAULT_AIINST_URL = "https://aiinst-backend.onrender.com/api/v1/compute/stream"
+DEFAULT_RELEASE_TAG = "reels-media"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+PUBLISHED_LOG_PATH = REELS_HOME / "ig_published.json"
+QUEUE_STATE_PATH = REELS_HOME / "ig_queue_state.json"
+PKT_TZ = timezone(timedelta(hours=5))
+_SRT_TIMECODE_RE = re.compile(r"^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}")
+_HASHTAG_RE = re.compile(r"#[A-Za-z0-9_]+")
+VALID_STATUSES = ("pending", "approved", "auto_post", "uploading", "uploaded", "upload_failed", "published", "rejected", "posted")
+
+
+class InstagramPublishError(RuntimeError):
+    """Raised when Meta Graph API returns an error or container fails processing."""
+
+
+@dataclass
+class InstagramConfig:
+    """Configuration loaded from environment variables for Instagram Graph API."""
+
+    ig_user_id: str
+    access_token: str
+    api_version: str = DEFAULT_API_VERSION
+    page_id: str = ""
+
+    @classmethod
+    def from_env(cls) -> "InstagramConfig":
+        """Load Instagram Graph API settings from environment variables."""
+        ig_user_id = os.getenv("IG_USER_ID", "").strip()
+        access_token = os.getenv("IG_ACCESS_TOKEN", "").strip()
+        api_version = os.getenv("IG_API_VERSION", DEFAULT_API_VERSION).strip() or DEFAULT_API_VERSION
+        page_id = os.getenv("IG_PAGE_ID", "").strip()
+
+        if not ig_user_id:
+            raise InstagramPublishError("IG_USER_ID is missing. Set it in .env or GitHub Secrets.")
+        if not access_token:
+            raise InstagramPublishError("IG_ACCESS_TOKEN is missing. Set it in .env or GitHub Secrets.")
+        return cls(
+            ig_user_id=ig_user_id,
+            access_token=access_token,
+            api_version=api_version,
+            page_id=page_id,
+        )
+
+
+@dataclass
+class AiinstConfig:
+    """Configuration for the aiinst.dev serverless AI caption agent."""
+
+    api_url: str
+    instance_id: str
+    api_key: str
+
+    @classmethod
+    def from_env(cls) -> "AiinstConfig | None":
+        """Return AiinstConfig if credentials are present, else None."""
+        api_key = os.getenv("AIINST_API_KEY", "").strip()
+        instance_id = os.getenv("AIINST_INSTANCE_ID", "").strip()
+        api_url = os.getenv("AIINST_API_URL", DEFAULT_AIINST_URL).strip() or DEFAULT_AIINST_URL
+        if not api_key or not instance_id or api_key == "your_aiinst_api_key":
+            return None
+        return cls(api_url=api_url, instance_id=instance_id, api_key=api_key)
+
+
+@dataclass
+class PublishResult:
+    """Outcome of publishing (or dry-running) an Instagram Reel."""
+
+    media_id: str
+    container_id: str
+    video_path: str
+    caption: str
+    srt_path: str = ""
+    caption_source: str = "manual"
+    dry_run: bool = False
+
+
+def _graph_request(
+    method: str,
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: int = 120,
+) -> dict[str, Any]:
+    """Send an HTTP request to Meta Graph / rupload endpoints and parse JSON."""
+    full_url = url
+    if params:
+        encoded = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+        full_url = f"{url}?{encoded}"
+
+    req_headers = {"Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+
+    req = urllib.request.Request(full_url, data=data, headers=req_headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            err_json = json.loads(body)
+            err = err_json.get("error", {})
+            msg = err.get("message") or body
+            code = err.get("code")
+            subcode = err.get("error_subcode")
+            detail = f"HTTP {exc.code} (code={code}, subcode={subcode}): {msg}"
+        except json.JSONDecodeError:
+            detail = f"HTTP {exc.code}: {body}"
+        raise InstagramPublishError(detail) from exc
+    except urllib.error.URLError as exc:
+        raise InstagramPublishError(f"Network error contacting Meta API: {exc.reason}") from exc
+
+
+def parse_srt_to_transcript(srt_path: Path) -> str:
+    """Extract clean spoken text from an .srt subtitle file."""
+    if not srt_path.exists():
+        return ""
+    lines: list[str] = []
+    for raw_line in srt_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.isdigit() or _SRT_TIMECODE_RE.match(line):
+            continue
+        clean = re.sub(r"<[^>]+>", "", line).strip()
+        if clean:
+            lines.append(clean)
+    return " ".join(lines)
+
+
+def find_matching_srt(
+    video_path: Path,
+    *,
+    export_dir: Path | None = None,
+    reels_dir: Path = REELS_HOME,
+) -> Path | None:
+    """Locate a matching .srt transcript next to the video or in Export/."""
+    candidates = [
+        video_path.with_suffix(".srt"),
+        reels_dir / f"{video_path.stem}.srt",
+    ]
+    if export_dir is not None:
+        candidates.append(export_dir / f"{video_path.stem}.srt")
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def extract_hashtags(caption: str) -> list[str]:
+    """Extract unique hashtags from a caption while preserving order."""
+    seen: set[str] = set()
+    tags: list[str] = []
+    for tag in _HASHTAG_RE.findall(caption or ""):
+        low = tag.lower()
+        if low not in seen:
+            seen.add(low)
+            tags.append(tag)
+    return tags
+
+
+def _clean_caption_text(raw_caption: str) -> str:
+    """Normalize AI-generated caption text and enforce Instagram's 2,200-char limit."""
+    text = raw_caption.strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ('"', "'"):
+        text = text[1:-1].strip()
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    if len(text) > 2200:
+        text = text[:2197].rstrip() + "..."
+    return text
+
+
+def _extract_aiinst_text(payload: Any) -> str:
+    """Extract text output from aiinst.dev response (plain string or JSON object)."""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("output", "response", "reply", "message", "text", "content", "result"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return str(payload)
+
+
+def generate_caption_with_aiinst(
+    video_path: Path,
+    transcript: str,
+    *,
+    aiinst_config: AiinstConfig | None = None,
+    timeout: int = 60,
+) -> str | None:
+    """Call aiinst.dev agent to write a viral Instagram caption from the Reel transcript."""
+    cfg = aiinst_config or AiinstConfig.from_env()
+    if cfg is None:
+        return None
+
+    title = video_path.stem.replace("_", " ").replace("-", " ").strip()
+    prompt_parts = [
+        f"Reel filename/topic: {title}",
+        f"Account: {os.getenv('BRAND_HANDLE', '@yourbrand')} ({os.getenv('BRAND_NAME', 'Your Brand')})",
+    ]
+    if transcript:
+        prompt_parts.append(f"Spoken SRT transcript:\n{transcript}")
+    else:
+        prompt_parts.append("No SRT transcript provided; craft an engaging caption from the Reel topic.")
+    prompt_parts.append(
+        "Write an engaging, viral Instagram Reels caption with a strong hook on line 1, "
+        "concise value lines, a clear call-to-action, and 6-8 relevant hashtags. "
+        "Return ONLY the ready-to-post caption text."
+    )
+
+    body = json.dumps(
+        {
+            "message": "\n\n".join(prompt_parts),
+            "session_id": f"ig-{video_path.stem}-{uuid.uuid4().hex[:8]}",
+        }
+    ).encode("utf-8")
+
+    req = urllib.request.Request(
+        cfg.api_url,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Instance-ID": cfg.instance_id,
+            "Authorization": f"Bearer {cfg.api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            if not raw.strip():
+                return None
+            try:
+                parsed = json.loads(raw)
+                extracted = _extract_aiinst_text(parsed)
+            except json.JSONDecodeError:
+                extracted = raw
+            cleaned = _clean_caption_text(extracted)
+            return cleaned or None
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+        return None
+
+
+def sync_export_to_ig_reels(
+    *,
+    export_dir: Path,
+    reels_dir: Path = REELS_HOME,
+    state_path: Path = QUEUE_STATE_PATH,
+) -> list[str]:
+    """Copy new .mp4 Reels and matching .srt transcripts from Export/ to Export/Instagram Reels/."""
+    reels_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[str] = []
+    if not export_dir.exists():
+        return copied
+
+    ignored = set(load_queue_state(state_path).get("ignored_files") or [])
+
+    for mp4 in sorted(export_dir.glob("*.mp4")):
+        if mp4.name.startswith("_test_") or mp4.name in ignored:
+            continue
+        dest_mp4 = reels_dir / mp4.name
+        if not dest_mp4.exists() or mp4.stat().st_mtime > dest_mp4.stat().st_mtime:
+            shutil.copy2(mp4, dest_mp4)
+            copied.append(mp4.name)
+
+        src_srt = export_dir / f"{mp4.stem}.srt"
+        if src_srt.exists():
+            dest_srt = reels_dir / src_srt.name
+            if not dest_srt.exists() or src_srt.stat().st_mtime > dest_srt.stat().st_mtime:
+                shutil.copy2(src_srt, dest_srt)
+
+    return copied
+
+
+def sync_cloud_repo(
+    mp4_files: list[Path] | None = None,
+    *,
+    reels_dir: Path = REELS_HOME,
+    repo: str = "",
+    release_tag: str = DEFAULT_RELEASE_TAG,
+) -> dict[str, Any]:
+    """Upload new MP4s to GitHub Release and push lightweight queue/SRT changes to GitHub."""
+    if not repo:
+        repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    targets = mp4_files if mp4_files is not None else sorted(reels_dir.glob("*.mp4"))
+    uploaded: list[str] = []
+    for mp4 in targets:
+        if not mp4.exists():
+            continue
+        proc = subprocess.run(
+            ["gh", "release", "upload", release_tag, str(mp4), "--clobber", "-R", repo],
+            cwd=reels_dir,
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            raise InstagramPublishError(f"Release upload failed for {mp4.name}: {(proc.stderr or proc.stdout).strip()}")
+        uploaded.append(mp4.name)
+
+    subprocess.run(["git", "add", "."], cwd=reels_dir, capture_output=True, text=True, creationflags=_NO_WINDOW)
+    commit_proc = subprocess.run(
+        ["git", "commit", "-m", "chore(ig): auto-sync new reel from Export/"],
+        cwd=reels_dir,
+        capture_output=True,
+        text=True,
+        creationflags=_NO_WINDOW,
+    )
+    committed = commit_proc.returncode == 0
+    if not committed and "nothing to commit" not in (commit_proc.stdout + commit_proc.stderr).lower():
+        raise InstagramPublishError((commit_proc.stderr or commit_proc.stdout).strip())
+
+    pull_proc = subprocess.run(
+        ["git", "pull", "--rebase", "--autostash", "origin", "main"],
+        cwd=reels_dir,
+        capture_output=True,
+        text=True,
+        creationflags=_NO_WINDOW,
+    )
+    if pull_proc.returncode != 0:
+        raise InstagramPublishError(f"git pull --rebase failed: {(pull_proc.stderr or pull_proc.stdout).strip()}")
+
+    push_proc = subprocess.run(
+        ["git", "push", "origin", "main"],
+        cwd=reels_dir,
+        capture_output=True,
+        text=True,
+        creationflags=_NO_WINDOW,
+    )
+    if push_proc.returncode != 0:
+        raise InstagramPublishError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+    return {"uploaded": uploaded, "committed": committed}
+
+
+def get_account_info(config: InstagramConfig) -> dict[str, Any]:
+    """Fetch basic Instagram Business account metadata to verify token & ID."""
+    url = f"https://graph.facebook.com/{config.api_version}/{config.ig_user_id}"
+    return _graph_request(
+        "GET",
+        url,
+        params={
+            "fields": "id,username,name,followers_count,media_count",
+            "access_token": config.access_token,
+        },
+    )
+
+
+def create_reels_container(
+    config: InstagramConfig,
+    *,
+    caption: str = "",
+    share_to_feed: bool = True,
+    resumable: bool = True,
+    video_url: str | None = None,
+    thumb_offset_ms: int | None = None,
+) -> str:
+    """Create an Instagram Reels media container and return its creation_id."""
+    url = f"https://graph.facebook.com/{config.api_version}/{config.ig_user_id}/media"
+    params: dict[str, Any] = {
+        "media_type": "REELS",
+        "caption": caption,
+        "share_to_feed": "true" if share_to_feed else "false",
+        "access_token": config.access_token,
+    }
+    if resumable:
+        params["upload_type"] = "resumable"
+    elif video_url:
+        params["video_url"] = video_url
+    else:
+        raise InstagramPublishError("Either resumable=True or video_url must be provided.")
+
+    if thumb_offset_ms is not None:
+        params["thumb_offset"] = str(thumb_offset_ms)
+
+    payload = _graph_request("POST", url, params=params, data=b"")
+    container_id = payload.get("id")
+    if not container_id:
+        raise InstagramPublishError(f"Unexpected container creation response: {payload}")
+    return str(container_id)
+
+
+def upload_local_video(config: InstagramConfig, container_id: str, video_path: Path) -> dict[str, Any]:
+    """Upload a local MP4/MOV video binary to Meta's rupload endpoint."""
+    if not video_path.exists():
+        raise InstagramPublishError(f"Video file not found: {video_path}")
+
+    file_size = video_path.stat().st_size
+    if file_size <= 0:
+        raise InstagramPublishError(f"Video file is empty: {video_path}")
+    if file_size > 300 * 1024 * 1024:
+        raise InstagramPublishError(f"Video exceeds Meta's 300 MB limit ({file_size / (1024 * 1024):.1f} MB).")
+
+    url = f"https://rupload.facebook.com/ig-api-upload/{config.api_version}/{container_id}"
+    video_bytes = video_path.read_bytes()
+    return _graph_request(
+        "POST",
+        url,
+        headers={
+            "Authorization": f"OAuth {config.access_token}",
+            "offset": "0",
+            "file_size": str(file_size),
+            "Content-Type": "application/octet-stream",
+        },
+        data=video_bytes,
+        timeout=300,
+    )
+
+
+def wait_for_container(
+    config: InstagramConfig,
+    container_id: str,
+    *,
+    poll_interval: float = 5.0,
+    max_wait_seconds: float = 300.0,
+) -> dict[str, Any]:
+    """Poll container processing status until Meta finishes encoding the Reel."""
+    url = f"https://graph.facebook.com/{config.api_version}/{container_id}"
+    deadline = time.monotonic() + max_wait_seconds
+
+    while True:
+        payload = _graph_request(
+            "GET",
+            url,
+            params={"fields": "status_code,status", "access_token": config.access_token},
+        )
+        status_code = payload.get("status_code", "")
+        if status_code == "FINISHED":
+            return payload
+        if status_code in ("ERROR", "EXPIRED"):
+            raise InstagramPublishError(f"Container {container_id} failed: {payload}")
+        if time.monotonic() >= deadline:
+            raise InstagramPublishError(
+                f"Timed out waiting for container {container_id} after {max_wait_seconds:.0f}s (last={payload})."
+            )
+        time.sleep(poll_interval)
+
+
+def publish_container(config: InstagramConfig, container_id: str) -> str:
+    """Publish a FINISHED Reels container and return the live Instagram media ID."""
+    url = f"https://graph.facebook.com/{config.api_version}/{config.ig_user_id}/media_publish"
+    payload = _graph_request(
+        "POST",
+        url,
+        params={"creation_id": container_id, "access_token": config.access_token},
+        data=b"",
+    )
+    media_id = payload.get("id")
+    if not media_id:
+        raise InstagramPublishError(f"Unexpected publish response: {payload}")
+    return str(media_id)
+
+
+def publish_reel(
+    video_path: Path,
+    *,
+    caption: str = "",
+    srt_path: Path | None = None,
+    caption_source: str = "manual",
+    share_to_feed: bool = True,
+    thumb_offset_ms: int | None = None,
+    dry_run: bool = False,
+    config: InstagramConfig | None = None,
+    video_url: str | None = None,
+) -> PublishResult:
+    """Upload and publish a Reel to Instagram (via video_url when available, else rupload)."""
+    cfg = config or InstagramConfig.from_env()
+    src = Path(video_path)
+    if not video_url and not src.exists():
+        raise InstagramPublishError(f"Video file not found: {src}")
+
+    resolved_srt = str(srt_path) if srt_path else ""
+
+    if dry_run:
+        info = get_account_info(cfg)
+        return PublishResult(
+            media_id=f"DRY_RUN:{info.get('username', cfg.ig_user_id)}",
+            container_id="DRY_RUN",
+            video_path=str(src),
+            caption=caption,
+            srt_path=resolved_srt,
+            caption_source=caption_source,
+            dry_run=True,
+        )
+
+    if video_url:
+        container_id = create_reels_container(
+            cfg,
+            caption=caption,
+            share_to_feed=share_to_feed,
+            resumable=False,
+            video_url=video_url,
+            thumb_offset_ms=thumb_offset_ms,
+        )
+    else:
+        container_id = create_reels_container(
+            cfg,
+            caption=caption,
+            share_to_feed=share_to_feed,
+            resumable=True,
+            thumb_offset_ms=thumb_offset_ms,
+        )
+        upload_local_video(cfg, container_id, src)
+
+    wait_for_container(cfg, container_id)
+    media_id = publish_container(cfg, container_id)
+    return PublishResult(
+        media_id=media_id,
+        container_id=container_id,
+        video_path=str(src),
+        caption=caption,
+        srt_path=resolved_srt,
+        caption_source=caption_source,
+        dry_run=False,
+    )
+
+
+def load_published_log(log_path: Path = PUBLISHED_LOG_PATH) -> list[dict[str, Any]]:
+    """Read the record of already-published Reels."""
+    if not log_path.exists():
+        return []
+    try:
+        data = json.loads(log_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
+def record_published_reel(
+    result: PublishResult,
+    *,
+    log_path: Path = PUBLISHED_LOG_PATH,
+    now_utc: datetime | None = None,
+) -> None:
+    """Persist a published Reel entry so queue automation never double-posts."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    ref = now_utc or datetime.now(timezone.utc)
+    entries = load_published_log(log_path)
+    entries.append(
+        {
+            "filename": Path(result.video_path).name,
+            "srt_name": Path(result.srt_path).name if result.srt_path else "",
+            "caption": result.caption,
+            "tags": extract_hashtags(result.caption),
+            "caption_source": result.caption_source,
+            "media_id": result.media_id,
+            "container_id": result.container_id,
+            "published_at_utc": ref.isoformat(),
+        }
+    )
+    log_path.write_text(json.dumps(entries, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def _build_default_caption(video_path: Path) -> str:
+    """Generate a clean fallback promotional caption when AI and queue are unavailable."""
+    title = video_path.stem.replace("_", " ").replace("-", " ").title()
+    return (
+        f"{title} — built & shipped in code.\n\n"
+        "Follow @howwebuild.co for daily builds, AI tools & software engineering demos.\n\n"
+        "#softwareengineering #aidevelopment #buildinpublic #coding #techreels"
+    )
+
+
+def resolve_caption_for_reel(
+    video_path: Path,
+    *,
+    explicit_caption: str = "",
+    aiinst_config: AiinstConfig | None = None,
+    export_dir: Path | None = None,
+    reels_dir: Path = REELS_HOME,
+) -> tuple[str, Path | None, str]:
+    """Determine final caption and SRT path for a Reel (manual -> aiinst.dev -> fallback)."""
+    srt_path = find_matching_srt(video_path, export_dir=export_dir, reels_dir=reels_dir)
+    if explicit_caption.strip():
+        return _clean_caption_text(explicit_caption), srt_path, "queue"
+
+    transcript = parse_srt_to_transcript(srt_path) if srt_path else ""
+    ai_caption = generate_caption_with_aiinst(video_path, transcript, aiinst_config=aiinst_config)
+    if ai_caption:
+        return ai_caption, srt_path, "aiinst"
+
+    return _build_default_caption(video_path), srt_path, "fallback"
+
+
+def load_queue_state(state_path: Path = QUEUE_STATE_PATH) -> dict[str, Any]:
+    """Load the Instagram Reels approval queue state JSON."""
+    default_state: dict[str, Any] = {
+        "schedule_time_pkt": "19:00",
+        "global_auto_post_pending": False,
+        "away_dates": [],
+        "ignored_files": [],
+        "items": [],
+    }
+    if not state_path.exists():
+        return default_state
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, dict):
+            return default_state
+        for key, val in default_state.items():
+            data.setdefault(key, val)
+        return data
+    except json.JSONDecodeError:
+        return default_state
+
+
+def save_queue_state(state: dict[str, Any], state_path: Path = QUEUE_STATE_PATH) -> None:
+    """Persist the Instagram Reels approval queue state JSON."""
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def prepare_ig_queue(
+    *,
+    sync_from_export: bool = False,
+    generate_captions: bool = True,
+    export_dir: Path | None = None,
+    reels_dir: Path = REELS_HOME,
+    state_path: Path = QUEUE_STATE_PATH,
+    log_path: Path = PUBLISHED_LOG_PATH,
+    aiinst_config: AiinstConfig | None = None,
+) -> dict[str, Any]:
+    """Sync Export/ -> Export/Instagram Reels/, detect new Reels, and generate pending AI captions."""
+    if sync_from_export and export_dir is not None:
+        sync_export_to_ig_reels(export_dir=export_dir, reels_dir=reels_dir, state_path=state_path)
+
+    reels_dir.mkdir(parents=True, exist_ok=True)
+    state = load_queue_state(state_path)
+    published_by_name = {entry.get("filename"): entry for entry in load_published_log(log_path)}
+    existing_by_name = {item.get("filename"): item for item in state["items"] if item.get("filename")}
+
+    now_utc = datetime.now(timezone.utc).isoformat()
+    for mp4 in sorted(reels_dir.glob("*.mp4")):
+        if mp4.name in existing_by_name:
+            item = existing_by_name[mp4.name]
+            item["video_path"] = mp4.name
+            if item.get("srt_path"):
+                item["srt_path"] = Path(item["srt_path"]).name
+            continue
+
+        if mp4.name in published_by_name:
+            pub = published_by_name[mp4.name]
+            cap = pub.get("caption", "")
+            state["items"].append(
+                {
+                    "filename": mp4.name,
+                    "video_path": mp4.name,
+                    "srt_path": Path(pub["srt_name"]).name if pub.get("srt_name") else "",
+                    "caption": cap,
+                    "tags": extract_hashtags(cap),
+                    "caption_source": pub.get("caption_source", "manual"),
+                    "status": "posted",
+                    "picked_at_utc": pub.get("published_at_utc", now_utc),
+                    "approved_at_utc": "",
+                    "published_at_utc": pub.get("published_at_utc", ""),
+                    "media_id": pub.get("media_id", ""),
+                    "container_id": pub.get("container_id", ""),
+                }
+            )
+            continue
+
+        if generate_captions:
+            caption, srt_path, caption_source = resolve_caption_for_reel(
+                mp4,
+                aiinst_config=aiinst_config,
+                export_dir=export_dir,
+                reels_dir=reels_dir,
+            )
+        else:
+            srt_path = find_matching_srt(mp4, export_dir=export_dir, reels_dir=reels_dir)
+            caption = _build_default_caption(mp4)
+            caption_source = "fallback"
+
+        state["items"].append(
+            {
+                "filename": mp4.name,
+                "video_path": mp4.name,
+                "srt_path": srt_path.name if srt_path else "",
+                "caption": caption,
+                "tags": extract_hashtags(caption),
+                "caption_source": caption_source,
+                "status": "pending",
+                "picked_at_utc": now_utc,
+                "approved_at_utc": "",
+                "published_at_utc": "",
+                "media_id": "",
+                "container_id": "",
+            }
+        )
+
+    save_queue_state(state, state_path)
+    return state
+
+
+def update_queue_item(
+    filename: str,
+    *,
+    status: str | None = None,
+    caption: str | None = None,
+    state_path: Path = QUEUE_STATE_PATH,
+) -> dict[str, Any]:
+    """Update a Reel's approval status or edited caption in ig_queue_state.json."""
+    if status is not None and status not in VALID_STATUSES:
+        raise InstagramPublishError(f"Invalid status '{status}'. Must be one of {VALID_STATUSES}.")
+    state = load_queue_state(state_path)
+    for item in state["items"]:
+        if item.get("filename") == filename:
+            if caption is not None:
+                cleaned = _clean_caption_text(caption)
+                item["caption"] = cleaned
+                item["tags"] = extract_hashtags(cleaned)
+                item["caption_source"] = "edited"
+            if status is not None:
+                item["status"] = status
+                if status in ("approved", "auto_post"):
+                    item["approved_at_utc"] = datetime.now(timezone.utc).isoformat()
+            save_queue_state(state, state_path)
+            return item
+    raise InstagramPublishError(f"Reel '{filename}' not found in queue state.")
+
+
+def is_unattended_day(state: dict[str, Any], *, now_utc: datetime | None = None) -> bool:
+    """Return True if global auto-post is ON or today's PKT date is in away_dates."""
+    if state.get("global_auto_post_pending"):
+        return True
+    ref = now_utc or datetime.now(timezone.utc)
+    today_pkt = ref.astimezone(PKT_TZ).strftime("%Y-%m-%d")
+    return today_pkt in (state.get("away_dates") or [])
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Prevent urllib from following 302 redirect so we can capture the signed CDN URL."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        return None
+
+
+def get_release_asset_cdn_url(filename: str) -> str | None:
+    """Resolve a direct signed CDN URL for a private GitHub Release asset so Meta can pull via video_url."""
+    repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    tag = os.getenv("IG_RELEASE_TAG", DEFAULT_RELEASE_TAG).strip() or DEFAULT_RELEASE_TAG
+    if not repo or not token:
+        return None
+
+    release_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+    req = urllib.request.Request(
+        release_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "ig-autoposter",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        target_name = Path(filename).name
+        asset = next((a for a in rel.get("assets", []) if a.get("name") == target_name), None)
+        if not asset:
+            return None
+
+        opener = urllib.request.build_opener(_NoRedirectHandler())
+        cdn_req = urllib.request.Request(
+            asset["url"],
+            headers={
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "ig-autoposter",
+            },
+        )
+        try:
+            opener.open(cdn_req, timeout=30)
+        except urllib.error.HTTPError as redir:
+            if redir.code in (301, 302, 303, 307, 308):
+                loc = redir.headers.get("Location")
+                if loc:
+                    return loc
+    except Exception:
+        return None
+    return None
+
+
+def ensure_reel_video_local(filename: str, reels_dir: Path = REELS_HOME) -> Path:
+    """Return local video path, downloading from GitHub Release 'reels-media' if running in Actions."""
+    local_path = reels_dir / Path(filename).name
+    if local_path.exists():
+        return local_path
+
+    repo = os.getenv("GITHUB_REPOSITORY", "").strip()
+    token = (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN") or "").strip()
+    tag = os.getenv("IG_RELEASE_TAG", DEFAULT_RELEASE_TAG).strip() or DEFAULT_RELEASE_TAG
+    if not repo or not token:
+        return local_path
+
+    release_url = f"https://api.github.com/repos/{repo}/releases/tags/{urllib.parse.quote(tag)}"
+    req = urllib.request.Request(
+        release_url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "ig-autoposter",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            rel = json.loads(resp.read().decode("utf-8"))
+        asset = next((a for a in rel.get("assets", []) if a.get("name") == local_path.name), None)
+        if not asset:
+            return local_path
+        dl_req = urllib.request.Request(
+            asset["url"],
+            headers={
+                "Accept": "application/octet-stream",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "ig-autoposter",
+            },
+        )
+        with urllib.request.urlopen(dl_req, timeout=300) as dl_resp, local_path.open("wb") as out:
+            while chunk := dl_resp.read(1024 * 256):
+                out.write(chunk)
+    except Exception:
+        pass
+    return local_path
+
+
+def has_posted_today_pkt(
+    log_path: Path = PUBLISHED_LOG_PATH,
+    *,
+    state: dict[str, Any] | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if a Reel was already uploaded/published today in Asia/Karachi (PKT)."""
+    ref = now_utc or datetime.now(timezone.utc)
+    today_pkt = ref.astimezone(PKT_TZ).strftime("%Y-%m-%d")
+
+    def _is_today(ts: str) -> bool:
+        if not ts:
+            return False
+        try:
+            dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+            return dt.astimezone(PKT_TZ).strftime("%Y-%m-%d") == today_pkt
+        except ValueError:
+            return False
+
+    for entry in load_published_log(log_path):
+        if _is_today(entry.get("published_at_utc", "")):
+            return True
+
+    if state:
+        for item in state.get("items", []):
+            if item.get("status") in ("uploaded", "published", "posted"):
+                if _is_today(item.get("uploaded_at_utc") or item.get("published_at_utc", "")):
+                    return True
+    return False
+
+
+def select_next_publishable_item(
+    state: dict[str, Any],
+    *,
+    reels_dir: Path = REELS_HOME,
+    now_utc: datetime | None = None,
+    target_filename: str = "",
+) -> dict[str, Any] | None:
+    """Pick the next Reel eligible to publish right now, ordered by approved_at_utc (1 per day)."""
+    unattended = is_unattended_day(state, now_utc=now_utc)
+    has_gh_release = bool(os.getenv("GITHUB_REPOSITORY") and (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")))
+
+    explicit_candidates: list[tuple[str, int, dict[str, Any]]] = []
+    pending_candidates: list[tuple[str, int, dict[str, Any]]] = []
+
+    for idx, item in enumerate(state.get("items", [])):
+        if target_filename and item.get("filename") != target_filename:
+            continue
+        status = item.get("status", "pending")
+        if status in ("uploading", "uploaded", "published", "posted", "rejected"):
+            continue
+        video_path = reels_dir / Path(item.get("video_path") or item["filename"]).name
+        if not video_path.exists() and not has_gh_release:
+            continue
+        if target_filename:
+            return item
+        if status in ("approved", "auto_post"):
+            sort_key = item.get("approved_at_utc") or item.get("picked_at_utc") or ""
+            explicit_candidates.append((sort_key, idx, item))
+        elif status == "pending" and unattended:
+            sort_key = item.get("picked_at_utc") or ""
+            pending_candidates.append((sort_key, idx, item))
+
+    if explicit_candidates:
+        explicit_candidates.sort(key=lambda t: (t[0], t[1]))
+        return explicit_candidates[0][2]
+    if pending_candidates:
+        pending_candidates.sort(key=lambda t: (t[0], t[1]))
+        return pending_candidates[0][2]
+    return None
+
+
+def _git_push_state_update(reels_dir: Path, message: str) -> None:
+    """Commit and push ig_queue_state.json mid-run in GitHub Actions so PWA sees 'uploading' live."""
+    if not os.getenv("GITHUB_ACTIONS") or not (reels_dir / ".git").exists():
+        return
+    subprocess.run(["git", "config", "user.name", "github-actions[bot]"], cwd=reels_dir, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"], cwd=reels_dir, capture_output=True)
+    subprocess.run(["git", "add", "ig_queue_state.json"], cwd=reels_dir, capture_output=True)
+    c = subprocess.run(["git", "commit", "-m", message], cwd=reels_dir, capture_output=True, text=True)
+    if c.returncode == 0:
+        subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"], cwd=reels_dir, capture_output=True)
+        subprocess.run(["git", "push", "origin", "main"], cwd=reels_dir, capture_output=True)
+
+
+def publish_next_from_queue(
+    *,
+    dry_run: bool = False,
+    sync_from_export: bool = False,
+    export_dir: Path | None = None,
+    reels_dir: Path = REELS_HOME,
+    state_path: Path = QUEUE_STATE_PATH,
+    log_path: Path = PUBLISHED_LOG_PATH,
+    config: InstagramConfig | None = None,
+    aiinst_config: AiinstConfig | None = None,
+    now_utc: datetime | None = None,
+    target_filename: str = "",
+) -> PublishResult | None:
+    """Sync new Reels, obey 1-per-day & approval-order rules, and publish the next eligible Reel."""
+    state = prepare_ig_queue(
+        sync_from_export=sync_from_export,
+        generate_captions=True,
+        export_dir=export_dir,
+        reels_dir=reels_dir,
+        state_path=state_path,
+        log_path=log_path,
+        aiinst_config=aiinst_config,
+    )
+    if not target_filename and not dry_run and has_posted_today_pkt(log_path, state=state, now_utc=now_utc):
+        return None
+
+    item = select_next_publishable_item(
+        state,
+        reels_dir=reels_dir,
+        now_utc=now_utc,
+        target_filename=target_filename,
+    )
+    if item is None:
+        return None
+
+    fname = item.get("video_path") or item["filename"]
+    video_url = None if dry_run else get_release_asset_cdn_url(fname)
+    video_path = reels_dir / Path(fname).name if video_url else ensure_reel_video_local(fname, reels_dir=reels_dir)
+    raw_srt = item.get("srt_path", "")
+    srt_path = (reels_dir / Path(raw_srt).name) if raw_srt else None
+    caption = item.get("caption") or _build_default_caption(video_path)
+    caption_source = item.get("caption_source", "aiinst")
+
+    if not dry_run:
+        item["status"] = "uploading"
+        item["last_error"] = ""
+        save_queue_state(state, state_path)
+        _git_push_state_update(reels_dir, f"chore(ig): uploading {item['filename']} [skip ci]")
+
+    try:
+        result = publish_reel(
+            video_path,
+            caption=caption,
+            srt_path=srt_path,
+            caption_source=caption_source,
+            dry_run=dry_run,
+            config=config,
+            video_url=video_url,
+        )
+    except Exception as exc:
+        if not dry_run:
+            item["status"] = "upload_failed"
+            item["last_error"] = str(exc)[:300]
+            save_queue_state(state, state_path)
+        raise
+
+    if not dry_run:
+        ref_now = now_utc or datetime.now(timezone.utc)
+        item["status"] = "uploaded"
+        item["media_id"] = result.media_id
+        item["container_id"] = result.container_id
+        item["uploaded_at_utc"] = ref_now.isoformat()
+        item["last_error"] = ""
+
+        # Optional: cross-post Reel to linked Facebook Page when cross_post_fb is true
+        if item.get("cross_post_fb"):
+            try:
+                from fb_autoposter import publish_fb_reel
+
+                fb_res = publish_fb_reel(
+                    caption=caption,
+                    video_path=video_path if not video_url else None,
+                    video_url=video_url,
+                    config=config,
+                )
+                item["fb_post_id"] = fb_res.post_id
+                item["fb_cross_post_error"] = ""
+            except Exception as fb_exc:
+                item["fb_cross_post_error"] = str(fb_exc)[:250]
+
+        save_queue_state(state, state_path)
+        record_published_reel(result, log_path=log_path, now_utc=ref_now)
+    return result
+
+
+if __name__ == "__main__":
+    dry = os.getenv("DRY_RUN", "false").lower() == "true"
+    target = os.getenv("TARGET_FILENAME", "").strip()
+    res = publish_next_from_queue(dry_run=dry, target_filename=target)
+    if res is None:
+        print("No approved/auto-post Reels ready to publish today. Pending items wait for approval.")
+    else:
+        print(f"{'DRY RUN OK' if res.dry_run else 'PUBLISHED'}: {Path(res.video_path).name} -> {res.media_id}")
