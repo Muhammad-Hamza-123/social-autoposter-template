@@ -3,5 +3,7 @@
   "global_auto_post_pending": false,
   "away_dates": [],
   "ignored_files": [],
-  "items": []
+  "items": [],
+  "auto_pick_daily": false,
+  "auto_approve_picked": false
 }
