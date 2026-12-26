@@ -40,17 +40,19 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 
 ---
 
-## Step 3: Create Your PWA Account & Auto-Configure Secrets (`⚙ Repo Setup`)
-1. Open the **Jarvis Social PWA** on your phone or browser.
-2. Tap **Create Account**, enter your **Name**, pick a **4–12 digit PIN**, select **Instagram & Facebook Autoposter**, and submit (**Pending Admin Approval**).
+## Step 3: Create Your GitHub Token + Configure PWA (`⚙ Repo Setup`)
+1. Generate a **GitHub Personal Access Token**:
+   - Go to [github.com/settings/tokens/new](https://github.com/settings/tokens/new) (**Tokens (classic)**).
+   - Check **`repo`** and **`workflow`**, click **Generate token**, and copy your `ghp_...` token.
+2. Open the **Jarvis Social PWA** on your phone or browser:
+   - Tap **Create Account**, enter your **Name**, pick a **4–12 digit PIN**, select **Instagram & Facebook Autoposter**, and submit (**Pending Admin Approval**).
 3. Once Admin approves your account, sign in with your PIN:
    - You will see **2 bottom tabs (`Instagram`, `Facebook`)** and **`⚙ Repo Setup`** at the top.
 4. Open **`⚙ Repo Setup`** and enter:
-   - Your private **GitHub Repo** (`username/repo`) + **GitHub Token** (`repo` & `workflow` permissions)
-   - Your **Meta 60-Day Access Token** (`EAA...`)
-   - Your **AIINST** API Key & Instance ID(s) (`aiinst.dev`)
-   - Optional **Pollinations** API Key (`gen.pollinations.ai`) + your **Brand Name & Handle**
-5. Click **Verify & Auto-Configure Repo** — the PWA automatically discovers your **Facebook Page ID** & **Instagram Business ID** and encrypts/uploads all secrets straight into your GitHub Repo!
+   - Your private **GitHub Repo** (`username/repo`) + your **`ghp_...` GitHub Token**
+   - Your **Meta 60-Day Access Token** (`EAA...`) — *do NOT look for Page ID or IG User ID manually; the PWA discovers both automatically from this token!*
+   - Optional: Your **AIINST** API Key & Instance ID(s) (`aiinst.dev`), **Pollinations** API Key, and **Brand Name & Handle**
+5. Click **Verify & Auto-Configure Repo** — all secrets are automatically encrypted and saved straight into your GitHub Repo!
 
 ---
 
@@ -60,4 +62,11 @@ If you export `.mp4` Reels (+ `.srt` transcripts) on your laptop and want them t
 2. Double-click **`setup_local_watcher.bat`** inside this cloned folder:
    - A native **Windows Folder Picker** opens — select the folder where your video editor / Reel engine saves finished `.mp4` + `.srt` files (or press Cancel to use this repo's `Export/` folder).
    - It saves `WATCH_EXPORT_DIR` into `.env` and registers a silent background watcher (`SocialAutoposterWatcher`) with zero terminal popups.
-3. Every time a new `.mp4` lands in that folder, it uploads straight to your GitHub Release `reels-media` and triggers a review card in the PWA!
+
+---
+
+## Bulk Folder & Daily Automation (1,500+ Videos Supported!)
+Once setup is complete, you only ever **drop videos into your chosen folder**:
+- **Rolling Cloud Buffer (Default):** Even if you drop **1,500 `.mp4` videos** into your folder at once, the watcher safely buffers up to **15 unposted Reels** in the cloud at a time, generates AI captions, and automatically brings in the next videos as previous days finish publishing.
+- **Tap `✓ Approve All (N)` in PWA:** Approves every queued video in order so **1 Reel publishes automatically every day at 7:00 PM PKT**.
+- **Want 100% Hands-Free (`Pick 1/Day` + `Auto-Approve`)?** Toggle **`Pick 1/Day Mode: ON`** and **`Auto-Approve Picked: ON`** inside the PWA Instagram tab — your laptop picks strictly **1 video per day** from your bulk folder, auto-approves it, and GitHub Actions posts it at **7:00 PM PKT** every single day with zero manual clicks!

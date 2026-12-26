@@ -98,14 +98,40 @@ def process_once() -> list[str]:
         except json.JSONDecodeError:
             seen = {}
 
+    if (REPO_ROOT / ".git").exists():
+        subprocess.run(
+            ["git", "pull", "--rebase", "--autostash", "origin", "main"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW,
+        )
+
     state_path = REPO_ROOT / "ig_queue_state.json"
     state = ig_autoposter.load_queue_state(state_path)
     ignored = set(state.get("ignored_files") or [])
     queued_names = {i.get("filename") for i in state.get("items", []) if i.get("filename")}
 
+    active_unposted = [
+        i
+        for i in (state.get("items") or [])
+        if i.get("status") in ("pending", "approved", "auto_post", "uploading", "uploaded")
+    ]
+    auto_pick_daily = bool(state.get("auto_pick_daily")) or os.getenv("WATCH_DAILY_PICK_ONE", "").lower() == "true"
+    auto_approve_picked = bool(state.get("auto_approve_picked")) or os.getenv("WATCH_AUTO_APPROVE_NEW", "").lower() == "true"
+    max_buffer = 1 if auto_pick_daily else max(1, int(os.getenv("WATCH_MAX_ACTIVE_BUFFER", "15")))
+
+    if auto_pick_daily and active_unposted:
+        return []
+
+    remaining_slots = max_buffer - len(active_unposted)
+    if remaining_slots <= 0:
+        return []
+    batch_limit = min(remaining_slots, 1 if auto_pick_daily else 5)
+
     candidates: list[Path] = []
     for mp4 in sorted(export_dir.glob("*.mp4")):
-        if mp4.name.startswith("_test_") or mp4.name in ignored:
+        if mp4.name.startswith("_test_") or mp4.name in ignored or mp4.name in queued_names:
             continue
         st = mp4.stat()
         prev = seen.get(mp4.name)
@@ -114,10 +140,12 @@ def process_once() -> list[str]:
             prev
             and prev.get("size") == st.st_size
             and abs(float(prev.get("mtime", 0)) - st.st_mtime) < 1e-3
-            and (mp4.name in queued_names or in_repo_copy)
+            and in_repo_copy
         ):
             continue
         candidates.append(mp4)
+        if len(candidates) >= batch_limit:
+            break
 
     if not candidates:
         return []
@@ -126,14 +154,7 @@ def process_once() -> list[str]:
     if not ready:
         return []
 
-    subprocess.run(
-        ["git", "pull", "--rebase", "--autostash", "origin", "main"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        creationflags=_NO_WINDOW,
-    )
-
+    selected_names = {p.name for p in ready}
     ig_autoposter.prepare_ig_queue(
         sync_from_export=True,
         generate_captions=True,
@@ -141,11 +162,20 @@ def process_once() -> list[str]:
         reels_dir=REPO_ROOT,
         state_path=state_path,
         log_path=REPO_ROOT / "ig_published.json",
+        only_filenames=selected_names,
+        auto_approve_picked=auto_approve_picked,
     )
 
     repo_slug = _resolve_repo_slug()
     dest_mp4s = [REPO_ROOT / p.name for p in ready if (REPO_ROOT / p.name).exists()]
     ig_autoposter.sync_cloud_repo(dest_mp4s, reels_dir=REPO_ROOT, repo=repo_slug)
+
+    # Remove temporary local copy in REPO_ROOT if source exists safely in WATCH_EXPORT_DIR
+    if export_dir.resolve() != REPO_ROOT.resolve():
+        for p in ready:
+            copy_in_repo = REPO_ROOT / p.name
+            if copy_in_repo.exists() and p.exists():
+                copy_in_repo.unlink(missing_ok=True)
 
     for p in ready:
         st = p.stat()

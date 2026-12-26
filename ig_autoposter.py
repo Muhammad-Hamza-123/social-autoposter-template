@@ -271,8 +271,9 @@ def sync_export_to_ig_reels(
     export_dir: Path,
     reels_dir: Path = REELS_HOME,
     state_path: Path = QUEUE_STATE_PATH,
+    only_filenames: set[str] | None = None,
 ) -> list[str]:
-    """Copy new .mp4 Reels and matching .srt transcripts from Export/ to Export/Instagram Reels/."""
+    """Copy new .mp4 Reels and matching .srt transcripts from Export/ to reels_dir."""
     reels_dir.mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if not export_dir.exists():
@@ -282,6 +283,8 @@ def sync_export_to_ig_reels(
 
     for mp4 in sorted(export_dir.glob("*.mp4")):
         if mp4.name.startswith("_test_") or mp4.name in ignored:
+            continue
+        if only_filenames is not None and mp4.name not in only_filenames:
             continue
         dest_mp4 = reels_dir / mp4.name
         if not dest_mp4.exists() or mp4.stat().st_mtime > dest_mp4.stat().st_mtime:
@@ -354,6 +357,21 @@ def sync_cloud_repo(
     )
     if push_proc.returncode != 0:
         raise InstagramPublishError(f"git push failed: {(push_proc.stderr or push_proc.stdout).strip()}")
+
+    # Keep reels-media Release well under GitHub's 1,000-asset cap by deleting already-published assets
+    try:
+        cur_state = load_queue_state(reels_dir / "ig_queue_state.json")
+        done_names = [i.get("filename") for i in cur_state.get("items", []) if i.get("status") in ("published", "posted") and i.get("filename")]
+        for old_name in done_names[:-25]:
+            subprocess.run(
+                ["gh", "release", "delete-asset", release_tag, str(old_name), "-y", "-R", repo],
+                cwd=reels_dir,
+                capture_output=True,
+                text=True,
+                creationflags=_NO_WINDOW,
+            )
+    except Exception:
+        pass
 
     return {"uploaded": uploaded, "committed": committed}
 
@@ -612,6 +630,8 @@ def load_queue_state(state_path: Path = QUEUE_STATE_PATH) -> dict[str, Any]:
     default_state: dict[str, Any] = {
         "schedule_time_pkt": "19:00",
         "global_auto_post_pending": False,
+        "auto_pick_daily": False,
+        "auto_approve_picked": False,
         "away_dates": [],
         "ignored_files": [],
         "items": [],
@@ -644,23 +664,35 @@ def prepare_ig_queue(
     state_path: Path = QUEUE_STATE_PATH,
     log_path: Path = PUBLISHED_LOG_PATH,
     aiinst_config: AiinstConfig | None = None,
+    only_filenames: set[str] | None = None,
+    auto_approve_picked: bool | None = None,
 ) -> dict[str, Any]:
-    """Sync Export/ -> Export/Instagram Reels/, detect new Reels, and generate pending AI captions."""
+    """Sync Export/ -> reels_dir, detect new Reels, and generate pending/auto_post AI captions."""
     if sync_from_export and export_dir is not None:
-        sync_export_to_ig_reels(export_dir=export_dir, reels_dir=reels_dir, state_path=state_path)
+        sync_export_to_ig_reels(
+            export_dir=export_dir,
+            reels_dir=reels_dir,
+            state_path=state_path,
+            only_filenames=only_filenames,
+        )
 
     reels_dir.mkdir(parents=True, exist_ok=True)
     state = load_queue_state(state_path)
+    auto_approve = bool(state.get("auto_approve_picked")) if auto_approve_picked is None else auto_approve_picked
     published_by_name = {entry.get("filename"): entry for entry in load_published_log(log_path)}
     existing_by_name = {item.get("filename"): item for item in state["items"] if item.get("filename")}
 
-    now_utc = datetime.now(timezone.utc).isoformat()
+    now_dt = datetime.now(timezone.utc)
+    now_utc = now_dt.isoformat()
+    added_idx = 0
     for mp4 in sorted(reels_dir.glob("*.mp4")):
         if mp4.name in existing_by_name:
             item = existing_by_name[mp4.name]
             item["video_path"] = mp4.name
             if item.get("srt_path"):
                 item["srt_path"] = Path(item["srt_path"]).name
+            continue
+        if only_filenames is not None and mp4.name not in only_filenames:
             continue
 
         if mp4.name in published_by_name:
@@ -696,6 +728,10 @@ def prepare_ig_queue(
             caption = _build_default_caption(mp4)
             caption_source = "fallback"
 
+        init_status = "auto_post" if auto_approve else "pending"
+        approved_at = (now_dt + timedelta(seconds=added_idx)).isoformat() if auto_approve else ""
+        added_idx += 1
+
         state["items"].append(
             {
                 "filename": mp4.name,
@@ -704,9 +740,9 @@ def prepare_ig_queue(
                 "caption": caption,
                 "tags": extract_hashtags(caption),
                 "caption_source": caption_source,
-                "status": "pending",
+                "status": init_status,
                 "picked_at_utc": now_utc,
-                "approved_at_utc": "",
+                "approved_at_utc": approved_at,
                 "published_at_utc": "",
                 "media_id": "",
                 "container_id": "",
