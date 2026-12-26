@@ -91,12 +91,15 @@ def process_once() -> list[str]:
     export_dir = Path(export_dir_raw) if export_dir_raw else (REPO_ROOT / "Export")
     export_dir.mkdir(parents=True, exist_ok=True)
 
-    seen: dict[str, Any] = {}
+    seen_data: dict[str, Any] = {}
     if SEEN_PATH.exists():
         try:
-            seen = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
+            seen_data = json.loads(SEEN_PATH.read_text(encoding="utf-8"))
         except json.JSONDecodeError:
-            seen = {}
+            seen_data = {}
+    if not isinstance(seen_data, dict):
+        seen_data = {}
+    daily_picks: dict[str, int] = seen_data.get("__daily_picks__") if isinstance(seen_data.get("__daily_picks__"), dict) else {}
 
     if (REPO_ROOT / ".git").exists():
         subprocess.run(
@@ -119,22 +122,32 @@ def process_once() -> list[str]:
     ]
     auto_pick_daily = bool(state.get("auto_pick_daily")) or os.getenv("WATCH_DAILY_PICK_ONE", "").lower() == "true"
     auto_approve_picked = bool(state.get("auto_approve_picked")) or os.getenv("WATCH_AUTO_APPROVE_NEW", "").lower() == "true"
-    max_buffer = 1 if auto_pick_daily else max(1, int(os.getenv("WATCH_MAX_ACTIVE_BUFFER", "15")))
+    max_stacked = 1 if auto_pick_daily else max(1, int(os.getenv("WATCH_MAX_ACTIVE_BUFFER", "100")))
+    daily_limit = 1 if auto_pick_daily else max(1, min(30, int(os.getenv("WATCH_DAILY_PICK_LIMIT", "15"))))
+
+    today_pkt = ig_autoposter.datetime.now(ig_autoposter.PKT_TZ).strftime("%Y-%m-%d")
+    picked_today = int(daily_picks.get(today_pkt, 0))
 
     if auto_pick_daily and active_unposted:
         return []
 
-    remaining_slots = max_buffer - len(active_unposted)
-    if remaining_slots <= 0:
+    remaining_stack_slots = max_stacked - len(active_unposted)
+    remaining_today_slots = daily_limit - picked_today
+    if remaining_stack_slots <= 0 or remaining_today_slots <= 0:
         return []
-    batch_limit = min(remaining_slots, 1 if auto_pick_daily else 5)
+
+    batch_limit = min(remaining_stack_slots, remaining_today_slots, 1 if auto_pick_daily else 5)
+
+    # Sort strictly by earliest added/modified timestamp so videos pick & post 1-by-1 in order added
+    all_mp4s = [p for p in export_dir.glob("*.mp4") if not p.name.startswith("_test_") and p.name not in ignored]
+    all_mp4s.sort(key=lambda p: (p.stat().st_mtime, p.name))
 
     candidates: list[Path] = []
-    for mp4 in sorted(export_dir.glob("*.mp4")):
-        if mp4.name.startswith("_test_") or mp4.name in ignored or mp4.name in queued_names:
+    for mp4 in all_mp4s:
+        if mp4.name in queued_names:
             continue
         st = mp4.stat()
-        prev = seen.get(mp4.name)
+        prev = seen_data.get(mp4.name) if isinstance(seen_data.get(mp4.name), dict) else None
         in_repo_copy = (REPO_ROOT / mp4.name).exists()
         if (
             prev
@@ -154,7 +167,8 @@ def process_once() -> list[str]:
     if not ready:
         return []
 
-    selected_names = {p.name for p in ready}
+    ordered_names = [p.name for p in ready]
+    selected_names = set(ordered_names)
     ig_autoposter.prepare_ig_queue(
         sync_from_export=True,
         generate_captions=True,
@@ -163,6 +177,7 @@ def process_once() -> list[str]:
         state_path=state_path,
         log_path=REPO_ROOT / "ig_published.json",
         only_filenames=selected_names,
+        ordered_filenames=ordered_names,
         auto_approve_picked=auto_approve_picked,
     )
 
@@ -170,7 +185,7 @@ def process_once() -> list[str]:
     dest_mp4s = [REPO_ROOT / p.name for p in ready if (REPO_ROOT / p.name).exists()]
     ig_autoposter.sync_cloud_repo(dest_mp4s, reels_dir=REPO_ROOT, repo=repo_slug)
 
-    # Remove temporary local copy in REPO_ROOT if source exists safely in WATCH_EXPORT_DIR
+    # Remove temporary duplicate local copy in REPO_ROOT if source stays safely in WATCH_EXPORT_DIR
     if export_dir.resolve() != REPO_ROOT.resolve():
         for p in ready:
             copy_in_repo = REPO_ROOT / p.name
@@ -179,8 +194,10 @@ def process_once() -> list[str]:
 
     for p in ready:
         st = p.stat()
-        seen[p.name] = {"size": st.st_size, "mtime": st.st_mtime}
-    SEEN_PATH.write_text(json.dumps(seen, indent=2), encoding="utf-8")
+        seen_data[p.name] = {"size": st.st_size, "mtime": st.st_mtime}
+    daily_picks = {today_pkt: picked_today + len(ready)}
+    seen_data["__daily_picks__"] = daily_picks
+    SEEN_PATH.write_text(json.dumps(seen_data, indent=2), encoding="utf-8")
 
     synced = [p.name for p in ready]
     _notify_pwa(synced)

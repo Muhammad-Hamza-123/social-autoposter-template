@@ -665,6 +665,7 @@ def prepare_ig_queue(
     log_path: Path = PUBLISHED_LOG_PATH,
     aiinst_config: AiinstConfig | None = None,
     only_filenames: set[str] | None = None,
+    ordered_filenames: list[str] | None = None,
     auto_approve_picked: bool | None = None,
 ) -> dict[str, Any]:
     """Sync Export/ -> reels_dir, detect new Reels, and generate pending/auto_post AI captions."""
@@ -683,9 +684,16 @@ def prepare_ig_queue(
     existing_by_name = {item.get("filename"): item for item in state["items"] if item.get("filename")}
 
     now_dt = datetime.now(timezone.utc)
-    now_utc = now_dt.isoformat()
     added_idx = 0
-    for mp4 in sorted(reels_dir.glob("*.mp4")):
+    if ordered_filenames:
+        ordered_paths = [reels_dir / Path(n).name for n in ordered_filenames if (reels_dir / Path(n).name).exists()]
+        seen_ordered = {p.name for p in ordered_paths}
+        candidate_mp4s = ordered_paths + [p for p in sorted(reels_dir.glob("*.mp4")) if p.name not in seen_ordered]
+    else:
+        candidate_mp4s = sorted(reels_dir.glob("*.mp4"))
+        candidate_mp4s.sort(key=lambda p: (p.stat().st_mtime, p.name))
+
+    for mp4 in candidate_mp4s:
         if mp4.name in existing_by_name:
             item = existing_by_name[mp4.name]
             item["video_path"] = mp4.name
@@ -707,7 +715,7 @@ def prepare_ig_queue(
                     "tags": extract_hashtags(cap),
                     "caption_source": pub.get("caption_source", "manual"),
                     "status": "posted",
-                    "picked_at_utc": pub.get("published_at_utc", now_utc),
+                    "picked_at_utc": pub.get("published_at_utc", now_dt.isoformat()),
                     "approved_at_utc": "",
                     "published_at_utc": pub.get("published_at_utc", ""),
                     "media_id": pub.get("media_id", ""),
@@ -730,6 +738,7 @@ def prepare_ig_queue(
 
         init_status = "auto_post" if auto_approve else "pending"
         approved_at = (now_dt + timedelta(seconds=added_idx)).isoformat() if auto_approve else ""
+        picked_ts = (now_dt + timedelta(seconds=added_idx)).isoformat()
         added_idx += 1
 
         state["items"].append(
@@ -741,7 +750,7 @@ def prepare_ig_queue(
                 "tags": extract_hashtags(caption),
                 "caption_source": caption_source,
                 "status": init_status,
-                "picked_at_utc": now_utc,
+                "picked_at_utc": picked_ts,
                 "approved_at_utc": approved_at,
                 "published_at_utc": "",
                 "media_id": "",
