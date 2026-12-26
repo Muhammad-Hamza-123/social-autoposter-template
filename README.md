@@ -41,9 +41,10 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
      - `instagram_basic`
      - `instagram_content_publish`
      - *(optional)* `instagram_manage_contents`
-7. **Connect Instagram & App Roles**:
-   - Ensure your Instagram account is a **Professional (Creator or Business)** account linked to your Facebook Page (`Facebook Page Settings -> Linked Accounts -> Instagram`).
-   - In the Meta App sidebar open **App Roles -> Roles**: verify your Facebook account is **Administrator**. If you connect an extra Instagram account under Development Mode, click **Add People -> Instagram Tester** and accept the invite inside Instagram (*Settings -> Apps and Websites -> Tester Invites*).
+7. **Connect Business Instagram & Accept Instagram Tester Invite (Mandatory in Development Mode!):**
+   - **Step A (Switch to Business Account in Instagram App):** Open the Instagram mobile app -> **Settings -> Account type and tools -> Switch to professional account -> Business** (do not leave it as Personal!), then link it to your Facebook Page (*Facebook Page Settings -> Linked Accounts -> Instagram*).
+   - **Step B (Add Instagram Tester):** In Meta Developers left sidebar open **App Roles -> Roles**. Confirm your Facebook account is **Administrator**. Next to **Instagram Testers**, click **Add People**, enter your Instagram username, and submit.
+   - **Step C (Accept the Pending Tester Invite):** Right next to your newly added Instagram account it will say **Pending** with a link. Click that link (or open Instagram Web/App -> **Settings -> Website Permissions / Apps and Websites -> Tester Invites**) and click **Accept**! *Meta Graph API will NOT detect your Instagram account until this invite is Accepted!*
 8. **Generate & Extend Your 60-Day Token (`Tools -> Graph API Explorer`)**:
    - In the top bar click **Tools -> Graph API Explorer**.
    - Right panel -> select your **Meta App** -> keep **User Token**.
@@ -75,9 +76,11 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 
 ---
 
-## Rolling Buffer & Offline Laptop Behavior (15/Day, Max 100 Stack)
+## Rolling Buffer & Offline Laptop Behavior (15 or 30/Day, Max 100 Stack)
 Once setup is complete, you only ever **drop videos into your chosen folder**:
-- **Rolling Daily Buffer (Default):** Whenever your laptop is ON, the watcher scans silently every 30s and syncs **up to 15 new `.mp4` videos per PKT day** (5 per upload batch, strictly **FIFO in the exact order added**) up to a **100-video max active stack** on GitHub Releases + PWA.
-- **Laptop Turned OFF for 2–3 Days?** All buffered videos synced while your laptop was on remain stored on GitHub Release `reels-media` and visible in the PWA. GitHub Actions continues publishing **1 Reel/day (7:00 PM PKT)** even while your laptop is completely OFF! When the stacked queue drops below 100 and a new day starts, turning the laptop back on picks the next 15/day automatically.
+- **Rolling Daily Buffer (Default — Configurable `15` or `30` / day inside PWA):** Whenever your laptop is ON, the watcher scans silently every 30s and syncs **up to 15 (or 30) new `.mp4` videos per PKT day** (in clean 5-video upload batches, strictly **FIFO in the exact order added**) up to a **100-video max active stack** on GitHub Releases + PWA.
+- **What if the laptop shuts off mid-day (e.g. after pushing only 7 out of 15)?**
+  - Every committed video is tracked directly in `ig_queue_state.json`. If you turn your laptop back on **the same day**, it sees 7 uploaded today and pushes only the remaining **8 (`#8..#15`)** to complete Monday's 15. If it stays off until **Tuesday**, it starts cleanly at **`#8`** and pushes up to 15 (`#8..#22`) — **zero videos skipped, zero duplicates**.
+- **Laptop Turned OFF for 2–3 Days?** All buffered videos synced while your laptop was on remain stored on GitHub Release `reels-media` and visible in the PWA. GitHub Actions continues publishing **1 Reel/day (7:00 PM PKT)** even while your laptop is completely OFF! When the stacked queue drops below 100, turning the laptop back on picks the next batch automatically.
 - **Tap `✓ Approve All (N)` in PWA:** Marks every queued pending video as `approved` in order so they post 1 per day automatically.
 - **Want Strictly `Pick 1/Day` + `Auto-Approve`?** Turn on **`Pick 1/Day Mode: ON`** + **`Auto-Approve Picked: ON`** inside the PWA Instagram tab to pick, AI-caption, auto-approve, and post strictly **1 video per day**.

@@ -67,7 +67,7 @@ def _wait_stable(path: Path, wait_sec: float = 3.0) -> bool:
     return path.exists() and path.stat().st_size == s1
 
 
-def _notify_pwa(filenames: list[str]) -> None:
+def _notify_pwa(filenames: list[str], repo_slug: str = "") -> None:
     url = os.getenv("JARVIS_REELS_NOTIFY_URL", "").strip()
     token = os.getenv("JARVIS_REELS_NOTIFY_TOKEN", "").strip()
     if not url or not token or not filenames:
@@ -75,7 +75,7 @@ def _notify_pwa(filenames: list[str]) -> None:
     try:
         req = urllib.request.Request(
             url,
-            data=json.dumps({"filenames": filenames}).encode("utf-8"),
+            data=json.dumps({"filenames": filenames, "repo": repo_slug}).encode("utf-8"),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
             method="POST",
         )
@@ -115,6 +115,18 @@ def process_once() -> list[str]:
     ignored = set(state.get("ignored_files") or [])
     queued_names = {i.get("filename") for i in state.get("items", []) if i.get("filename")}
 
+    today_pkt = ig_autoposter.datetime.now(ig_autoposter.PKT_TZ).strftime("%Y-%m-%d")
+
+    def _picked_today_pkt(item: dict[str, Any]) -> bool:
+        ts = item.get("picked_at_utc") or ""
+        if not ts:
+            return False
+        try:
+            dt = ig_autoposter.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            return dt.astimezone(ig_autoposter.PKT_TZ).strftime("%Y-%m-%d") == today_pkt
+        except ValueError:
+            return False
+
     active_unposted = [
         i
         for i in (state.get("items") or [])
@@ -122,11 +134,16 @@ def process_once() -> list[str]:
     ]
     auto_pick_daily = bool(state.get("auto_pick_daily")) or os.getenv("WATCH_DAILY_PICK_ONE", "").lower() == "true"
     auto_approve_picked = bool(state.get("auto_approve_picked")) or os.getenv("WATCH_AUTO_APPROVE_NEW", "").lower() == "true"
-    max_stacked = 1 if auto_pick_daily else max(1, int(os.getenv("WATCH_MAX_ACTIVE_BUFFER", "100")))
-    daily_limit = 1 if auto_pick_daily else max(1, min(30, int(os.getenv("WATCH_DAILY_PICK_LIMIT", "15"))))
+    max_stacked = 1 if auto_pick_daily else max(1, int(state.get("max_stacked_queue") or os.getenv("WATCH_MAX_ACTIVE_BUFFER", "100")))
+    state_daily = int(state.get("daily_pick_limit") or os.getenv("WATCH_DAILY_PICK_LIMIT", "15"))
+    daily_limit = 1 if auto_pick_daily else max(1, min(30, state_daily))
 
-    today_pkt = ig_autoposter.datetime.now(ig_autoposter.PKT_TZ).strftime("%Y-%m-%d")
-    picked_today = int(daily_picks.get(today_pkt, 0))
+    # Count only videos ACTUALLY synced to GitHub today (survives mid-batch crashes without dropping #8..#15)
+    picked_today = sum(
+        1
+        for i in (state.get("items") or [])
+        if i.get("status") != "rejected" and _picked_today_pkt(i)
+    )
 
     if auto_pick_daily and active_unposted:
         return []
@@ -200,7 +217,7 @@ def process_once() -> list[str]:
     SEEN_PATH.write_text(json.dumps(seen_data, indent=2), encoding="utf-8")
 
     synced = [p.name for p in ready]
-    _notify_pwa(synced)
+    _notify_pwa(synced, repo_slug)
     return synced
 
 
