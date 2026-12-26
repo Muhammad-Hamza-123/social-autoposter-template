@@ -695,6 +695,34 @@ def _find_todays_reel_srt(
     return (chosen.name, transcript) if transcript else ("", "")
 
 
+def _find_todays_reel_title(
+    today_pkt: str,
+    reels_dir: Path,
+    used_videos: set[str] | None = None,
+) -> str:
+    """Fallback when no .srt exists: pick today's/active Reel video filename to derive title & hashtags."""
+    used = {u for u in (used_videos or set()) if u}
+    for json_name in ("ig_queue_state.json", "ig_published_history.json", "ig_published.json"):
+        p = reels_dir / json_name
+        if not p.exists():
+            continue
+        try:
+            data = json.loads(p.read_text(encoding="utf-8-sig"))
+        except json.JSONDecodeError:
+            continue
+        entries = data.get("items", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            fname = str(entry.get("filename") or "").strip()
+            if fname and fname not in used:
+                return fname
+    for mp4 in sorted(reels_dir.glob("*.mp4")):
+        if not mp4.name.startswith("_test_") and mp4.name not in used:
+            return mp4.name
+    return ""
+
+
 def render_educational_poster(
     bg_path: Path,
     out_path: Path,
@@ -806,10 +834,17 @@ def generate_and_queue_fb_post(
 
     resolved_srt = ""
     srt_transcript = ""
+    source_video = ""
+    no_srt_fallback = False
     if source_srt == "__AUTO_TODAY__":
         today_pkt = datetime.now(PKT_TZ).strftime("%Y-%m-%d")
         used_srts = {str(i.get("source_srt") or "") for i in state.get("items", []) if i.get("source_srt")}
+        used_videos = {str(i.get("source_video") or "") for i in state.get("items", []) if i.get("source_video")}
         resolved_srt, srt_transcript = _find_todays_reel_srt(today_pkt, reels_dir, used_srts=used_srts)
+        if not srt_transcript:
+            source_video = _find_todays_reel_title(today_pkt, reels_dir, used_videos=used_videos)
+            if source_video:
+                no_srt_fallback = True
     elif source_srt.strip():
         candidate = reels_dir / Path(source_srt.strip()).name
         if not candidate.exists():
@@ -819,14 +854,24 @@ def generate_and_queue_fb_post(
             srt_transcript = parse_srt_to_transcript(candidate)
 
     effective_hint = topic_hint.strip()
+    brand_label = os.getenv("BRAND_NAME", "How We Build").strip() or "How We Build"
     if srt_transcript:
         snippet = srt_transcript[:1600]
         if effective_hint:
             effective_hint = f"{effective_hint}\nSpoken Reel transcript ({resolved_srt}): {snippet}"
         else:
             effective_hint = (
-                f"Create an original How We Build Facebook post inspired by today's Reel transcript ({resolved_srt}): "
+                f"Create an original {brand_label} Facebook post inspired by today's Reel transcript ({resolved_srt}): "
                 f"{snippet}"
+            )
+    elif source_video:
+        clean_title = Path(source_video).stem.replace("_", " ").replace("-", " ").strip().title()
+        no_srt_fallback = True
+        if effective_hint:
+            effective_hint = f"{effective_hint}\nVideo Title (no .srt transcript provided): {clean_title}"
+        else:
+            effective_hint = (
+                f"Create an original {brand_label} Facebook post, engaging caption, and targeted #hashtags strictly from this Reel video title (no .srt transcript was provided): {clean_title}"
             )
 
     copy = _generate_fb_copy_with_aiinst(
@@ -874,6 +919,8 @@ def generate_and_queue_fb_post(
         "image_source": image_source,
         "image_path": f"fb_posts/{img_name}",
         "source_srt": resolved_srt,
+        "source_video": source_video,
+        "no_srt_fallback": no_srt_fallback,
         "auto_approve_if_not_rejected": bool(auto_approve_if_not_rejected),
         "caption": caption,
         "tags": extract_hashtags(caption),

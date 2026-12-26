@@ -67,7 +67,7 @@ def _wait_stable(path: Path, wait_sec: float = 3.0) -> bool:
     return path.exists() and path.stat().st_size == s1
 
 
-def _notify_pwa(filenames: list[str], repo_slug: str = "") -> None:
+def _notify_pwa(filenames: list[str], repo_slug: str = "", no_srt_files: list[str] | None = None) -> None:
     url = os.getenv("JARVIS_REELS_NOTIFY_URL", "").strip()
     token = os.getenv("JARVIS_REELS_NOTIFY_TOKEN", "").strip()
     if not url or not token or not filenames:
@@ -75,7 +75,9 @@ def _notify_pwa(filenames: list[str], repo_slug: str = "") -> None:
     try:
         req = urllib.request.Request(
             url,
-            data=json.dumps({"filenames": filenames, "repo": repo_slug}).encode("utf-8"),
+            data=json.dumps(
+                {"filenames": filenames, "noSrtFiles": no_srt_files or [], "repo": repo_slug}
+            ).encode("utf-8"),
             headers={"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
             method="POST",
         )
@@ -217,7 +219,13 @@ def process_once() -> list[str]:
     SEEN_PATH.write_text(json.dumps(seen_data, indent=2), encoding="utf-8")
 
     synced = [p.name for p in ready]
-    _notify_pwa(synced, repo_slug)
+    final_state = ig_autoposter.load_queue_state(state_path)
+    no_srt_files = [
+        i.get("filename")
+        for i in final_state.get("items", [])
+        if i.get("filename") in selected_names and not i.get("srt_path")
+    ]
+    _notify_pwa(synced, repo_slug, no_srt_files)
     return synced
 
 
