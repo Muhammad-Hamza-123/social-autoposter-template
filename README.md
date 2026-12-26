@@ -58,8 +58,8 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 1. **Create a GitHub Personal Access Token**:
    - Go to [github.com/settings/tokens/new](https://github.com/settings/tokens/new) (**Tokens (classic)**), check **`repo`** and **`workflow`**, click **Generate token**, and copy `ghp_...`.
 2. **Sign Up in Jarvis Social PWA**:
-   - Open the PWA -> tap **Create Account** -> enter Name + PIN -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
-3. **Open `⚙ Repo Setup` (top bar of PWA) — Exact Fields to Fill**:
+   - Open the PWA -> tap **Create Account** -> enter Name + a **strong unique 6–12 digit PIN** (no `123456` or `111111`) -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
+3. **Open `⚙ Repo Setup` (top bar / sidebar of PWA) — Exact Fields to Fill**:
    - **`Your Private GitHub Repository`**: paste `yourusername/your-cloned-repo`
    - **`GitHub Personal Access Token`**: paste your `ghp_...` token *(stored safely in backend + used to push encrypted Actions Secrets into `Repo Settings -> Secrets -> Actions` automatically)*
    - **`Meta Long-Lived Access Token`**: paste your 60-day **`EAA...`** token from Step 2.8
@@ -73,6 +73,22 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 2. Double-click **`setup_local_watcher.bat`** inside this cloned folder:
    - A native **Windows Folder Picker** opens — select the folder where your video editor / Reel engine saves `.mp4` + `.srt` files.
    - It writes `WATCH_EXPORT_DIR` into `.env` and registers a silent background watcher (`SocialAutoposterWatcher`) with zero terminal popups.
+
+---
+
+## Step 5 (Optional): Set Up AIINST (`aiinst.dev`) for Smart AI Captions + What If You Have No `.srt`?
+### What is AIINST and why do we use it?
+[aiinst.dev](https://aiinst.dev) hosts your serverless AI copywriter agents so this repo doesn't need paid OpenAI/Gemini billing keys:
+1. Log into **aiinst.dev** -> create **2 Instances**:
+   - **Instance 1 (`AIINST_INSTANCE_ID` — Instagram Reels Caption Writer):**
+     > *"You are a viral social media copywriter. Given a Reel topic or spoken SRT transcript, write: (1) a scroll-stopping hook on line 1, (2) 2-3 concise lines explaining what was built and why it matters, (3) a clear CTA, and (4) 6-8 targeted hashtags. Output ONLY the final caption."*
+   - **Instance 2 (`AIINST_FB_INSTANCE_ID` — Facebook Post Generator):**
+     > *"You are a content strategist. Output STRICT JSON `{category, headline, subheadline, bullets, image_prompt, caption}` for an educational social post card."*
+2. Copy your Server API Key (`sk_live_...`) + both `inst_...` IDs and paste them inside **PWA -> `⚙ Repo Setup` -> Optional: AI & Image Keys**.
+
+### What happens if my videos have NO `.srt` subtitle file?
+- Everything still uploads and posts 100% normally!
+- Without an `.srt`, the caption generator reads your `.mp4` filename/title instead (using AIINST if configured, or a clean fallback template you can edit anytime in the PWA).
 
 ---
 
