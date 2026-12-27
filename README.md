@@ -1,13 +1,14 @@
 # Social Autoposter Template (Instagram Reels + Facebook Page)
 
-Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **GitHub Actions**, **AIINST** (`aiinst.dev`), **Pollinations** (`zimage`), and the **Jarvis Social PWA** — with **zero Vercel video bandwidth** and **zero Meta Business Verification**.
+Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **GitHub Actions**, **AIINST** (`aiinst.dev`), **Pollinations** (`zimage`), and the **[Omni Group AI PWA](https://omni-group-ai.vercel.app)** — with **zero Vercel video bandwidth** and **zero Meta Business Verification**.
 
 ---
 
 ## Architecture Overview
-- **Zero-Cost Cloud Scheduling:** GitHub Actions publishes daily at **7:00 PM PKT** (Instagram Reels) and **7:05 PM PKT** (Facebook Page Posts) — even when your laptop is turned off.
+- **Zero-Cost Cloud Scheduling:** Triggered accurately every 15 minutes at your chosen PKT posting time (default **7:00 PM PKT** Reels / **7:05 PM PKT** Facebook Page, editable anytime inside **Omni Group AI**) — even when your laptop is turned off.
 - **Zero Vercel Bandwidth for Videos:** Your laptop uploads `.mp4` Reels directly to your private repo's **`reels-media` GitHub Release**, and the PWA streams directly via GitHub CDN redirect.
-- **Smart Daily Sync:** If no Facebook post was created manually for the day, **Auto-Generate Daily** drafts one from today's Reel `.srt` transcript for your mobile review (auto-approving at 7:05 PM PKT unless you click Reject).
+- **Large Video Safe (`> 240 MB` / `> 500 MB`):** Videos larger than 240 MB are automatically compressed to clean 1080p H.264 (`< 300 MB` Meta Reels limit) via FFmpeg before Meta ingestion while keeping your original file untouched locally.
+- **Smart Daily Sync:** If no Facebook post was created manually for the day, **Auto-Generate Daily** drafts one from today's Reel `.srt` transcript (or video title) for your mobile review.
 
 ---
 
@@ -57,14 +58,14 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 ## Step 3: Where to Put Your GitHub Token, Repo & Meta Token (`⚙ Repo Setup`)
 1. **Create a GitHub Personal Access Token**:
    - Go to [github.com/settings/tokens/new](https://github.com/settings/tokens/new) (**Tokens (classic)**), check **`repo`** and **`workflow`**, click **Generate token**, and copy `ghp_...`.
-2. **Sign Up in Jarvis Social PWA**:
-   - Open the PWA -> tap **Create Account** -> enter Name + a **strong unique 6–12 digit PIN** (no `123456` or `111111`) -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
-3. **Open `⚙ Repo Setup` (top bar / sidebar of PWA) — Exact Fields to Fill**:
+2. **Sign Up in [Omni Group AI PWA](https://omni-group-ai.vercel.app)**:
+   - Open **[https://omni-group-ai.vercel.app](https://omni-group-ai.vercel.app)** -> tap **Create Account** -> enter your Name + a **strong unique 6–12 digit PIN** (no sequential/repeated PINs like `123456` or `111111`) -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
+3. **Open `⚙ Repo Setup` (top bar / sidebar of Omni Group AI) — Exact Fields to Fill**:
    - **`Your Private GitHub Repository`**: paste `yourusername/your-cloned-repo`
    - **`GitHub Personal Access Token`**: paste your `ghp_...` token *(stored safely in backend + used to push encrypted Actions Secrets into `Repo Settings -> Secrets -> Actions` automatically)*
    - **`Meta Long-Lived Access Token`**: paste your 60-day **`EAA...`** token from Step 2.8
    - **What about `IG_PAGE_ID` and `IG_USER_ID`?** **Do NOT look for or paste IDs manually!** Click **Verify & Auto-Configure Repo** and the PWA calls Meta `me/accounts`, detects both IDs, and encrypts everything into your GitHub Repo automatically.
-   - *(Optional)* Expand **AI & Image Keys** to enter your AIINST Instance IDs/API Key (`aiinst.dev`) and Pollinations API Key.
+   - *(Optional)* Expand **Optional: AI & Image Keys** to enter your AIINST Instance IDs/API Key (`aiinst.dev`) and Pollinations API Key (`pollinations.ai`).
 
 ---
 
@@ -76,19 +77,22 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 
 ---
 
-## Step 5 (Optional): Set Up AIINST (`aiinst.dev`) for Smart AI Captions + What If You Have No `.srt`?
-### What is AIINST and why do we use it?
-[aiinst.dev](https://aiinst.dev) hosts your serverless AI copywriter agents so this repo doesn't need paid OpenAI/Gemini billing keys:
-1. Log into **aiinst.dev** -> create **2 Instances**:
-   - **Instance 1 (`AIINST_INSTANCE_ID` — Instagram Reels Caption Writer):**
-     > *"You are a viral social media copywriter. Given a Reel topic or spoken SRT transcript, write: (1) a scroll-stopping hook on line 1, (2) 2-3 concise lines explaining what was built and why it matters, (3) a clear CTA, and (4) 6-8 targeted hashtags. Output ONLY the final caption."*
-   - **Instance 2 (`AIINST_FB_INSTANCE_ID` — Facebook Post Generator):**
-     > *"You are a content strategist. Output STRICT JSON `{category, headline, subheadline, bullets, image_prompt, caption}` for an educational social post card."*
-2. Copy your Server API Key (`sk_live_...`) + both `inst_...` IDs and paste them inside **PWA -> `⚙ Repo Setup` -> Optional: AI & Image Keys**.
+## Step 5: Automatic Captions, `#Hashtags` & Optional Upgrades
+Whenever your laptop watcher picks up a newly uploaded `.mp4` video (from `WATCH_EXPORT_DIR`):
+1. **With `.srt` transcript:** The spoken subtitles are sent to your **AIINST** copywriter agent (if configured) to write a scroll-stopping hook, concise summary, CTA, and 6–8 targeted `#hashtags`.
+2. **Without `.srt` transcript:** Automation still runs 100% normally — captions & `#hashtags` are generated cleanly from the `.mp4` filename/title and your brand details (via AIINST if connected, or a ready-to-post fallback template).
+3. **Full Edit Control in PWA:** Inside the **Reels** and **Facebook** tabs of **[Omni Group AI](https://omni-group-ai.vercel.app)**, you can edit any caption, add/remove `#hashtag` pills, or tap **Regenerate AI** before approving.
 
-### What happens if my videos have NO `.srt` subtitle file?
-- Everything still uploads and posts 100% normally!
-- Without an `.srt`, the caption generator reads your `.mp4` filename/title instead (using AIINST if configured, or a clean fallback template you can edit anytime in the PWA).
+### Optional Add-Ons (Enable Whenever Needed)
+- **AIINST (`aiinst.dev` — Smart AI Copy & FB Post Writer):** Sign into **aiinst.dev** -> create **2 Instances**:
+  - **Instance 1 (`AIINST_INSTANCE_ID` — Instagram Reels Caption Agent):**
+    > *"You are a viral social media copywriter. Given a Reel topic or spoken SRT transcript, write: (1) a scroll-stopping hook on line 1, (2) 2-3 concise lines explaining what was built and why it matters, (3) a clear CTA, and (4) 6-8 targeted hashtags. Output ONLY the final caption."*
+  - **Instance 2 (`AIINST_FB_INSTANCE_ID` — Facebook Post Generator):**
+    > *"You are a content strategist. Output STRICT JSON `{category, headline, subheadline, bullets, image_prompt, caption}` for an educational social post card."*
+  - Paste your Server API Key (`sk_live_...`) + both `inst_...` IDs in **Omni Group AI -> `⚙ Repo Setup` -> Optional: AI & Image Keys**.
+- **Pollinations API Key (`pollinations.ai` — Custom AI Visuals for FB Cards):** Optional key if you want custom AI-generated backgrounds on daily Facebook cards (otherwise clean branded educational Pillow cards or your own **Upload Image** photos work without any key).
+- **Custom Posting Time & Away Dates:** Change your daily posting time (`HH:MM PKT`) independently for Instagram and Facebook right inside each tab (`⏰ Schedule · Away`), set unattended **Away Dates**, or toggle **Cross-Post to FB** on any Reel.
+- **500 MB+ / Large Video Auto-Optimization:** If FFmpeg is installed on your system (and automatically on GitHub Actions), any `.mp4` over 240 MB is cleanly compressed under Meta's 300 MB Reels cap before publishing.
 
 ---
 
