@@ -29,7 +29,18 @@ QUEUE_STATE_PATH = REELS_HOME / "ig_queue_state.json"
 PKT_TZ = timezone(timedelta(hours=5))
 _SRT_TIMECODE_RE = re.compile(r"^\d{2}:\d{2}:\d{2}[,.]\d{3}\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}")
 _HASHTAG_RE = re.compile(r"#[A-Za-z0-9_]+")
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 VALID_STATUSES = ("pending", "approved", "auto_post", "uploading", "uploaded", "upload_failed", "published", "rejected", "posted")
+
+
+def is_photo_filename(name: str) -> bool:
+    """Return True if filename has a supported Instagram Feed photo extension."""
+    return Path(name).suffix.lower() in PHOTO_EXTS
+
+
+def is_photo_item(item: dict[str, Any]) -> bool:
+    """Return True if a queue entry represents an Instagram photo rather than a video Reel."""
+    return item.get("media_type") == "photo" or is_photo_filename(str(item.get("filename") or item.get("image_path") or ""))
 
 
 class InstagramPublishError(RuntimeError):
@@ -207,28 +218,33 @@ def _extract_aiinst_text(payload: Any) -> str:
 
 
 def generate_caption_with_aiinst(
-    video_path: Path,
+    media_path: Path,
     transcript: str,
     *,
     aiinst_config: AiinstConfig | None = None,
+    media_type: str | None = None,
     timeout: int = 60,
 ) -> str | None:
-    """Call aiinst.dev agent to write a viral Instagram caption from the Reel transcript."""
+    """Call aiinst.dev agent to write a viral Instagram caption for a Reel video or Feed photo."""
     cfg = aiinst_config or AiinstConfig.from_env()
     if cfg is None:
         return None
 
-    title = video_path.stem.replace("_", " ").replace("-", " ").strip()
+    kind = media_type or ("photo" if is_photo_filename(media_path.name) else "video")
+    title = media_path.stem.replace("_", " ").replace("-", " ").strip()
+    kind_label = "Instagram Feed Photo" if kind == "photo" else "Instagram Reel"
     prompt_parts = [
-        f"Reel filename/topic: {title}",
+        f"{kind_label} filename/topic: {title}",
         f"Account: {os.getenv('BRAND_HANDLE', '@yourbrand')} ({os.getenv('BRAND_NAME', 'Your Brand')})",
     ]
     if transcript:
         prompt_parts.append(f"Spoken SRT transcript:\n{transcript}")
+    elif kind == "photo":
+        prompt_parts.append(f"Photo topic: {title}. Write an engaging Instagram post caption from this photo topic.")
     else:
         prompt_parts.append("No SRT transcript provided; craft an engaging caption from the Reel topic.")
     prompt_parts.append(
-        "Write an engaging, viral Instagram Reels caption with a strong hook on line 1, "
+        f"Write an engaging, viral {kind_label} caption with a strong hook on line 1, "
         "concise value lines, a clear call-to-action, and 6-8 relevant hashtags. "
         "Return ONLY the ready-to-post caption text."
     )
@@ -236,7 +252,7 @@ def generate_caption_with_aiinst(
     body = json.dumps(
         {
             "message": "\n\n".join(prompt_parts),
-            "session_id": f"ig-{video_path.stem}-{uuid.uuid4().hex[:8]}",
+            "session_id": f"ig-{media_path.stem}-{uuid.uuid4().hex[:8]}",
         }
     ).encode("utf-8")
 
@@ -274,15 +290,20 @@ def sync_export_to_ig_reels(
     state_path: Path = QUEUE_STATE_PATH,
     only_filenames: set[str] | None = None,
 ) -> list[str]:
-    """Copy new .mp4 Reels and matching .srt transcripts from Export/ to reels_dir."""
+    """Copy new .mp4 Reels (root or videos/) + matching .srt and photos/* from Export/ to reels_dir."""
     reels_dir.mkdir(parents=True, exist_ok=True)
+    (reels_dir / "photos").mkdir(parents=True, exist_ok=True)
     copied: list[str] = []
     if not export_dir.exists():
         return copied
 
     ignored = set(load_queue_state(state_path).get("ignored_files") or [])
 
-    for mp4 in sorted(export_dir.glob("*.mp4")):
+    video_sources: list[Path] = list(sorted(export_dir.glob("*.mp4")))
+    if (export_dir / "videos").is_dir():
+        video_sources.extend(sorted((export_dir / "videos").glob("*.mp4")))
+
+    for mp4 in video_sources:
         if mp4.name.startswith("_test_") or mp4.name in ignored:
             continue
         if only_filenames is not None and mp4.name not in only_filenames:
@@ -292,11 +313,27 @@ def sync_export_to_ig_reels(
             shutil.copy2(mp4, dest_mp4)
             copied.append(mp4.name)
 
-        src_srt = export_dir / f"{mp4.stem}.srt"
+        src_srt = mp4.with_suffix(".srt")
+        if not src_srt.exists():
+            src_srt = export_dir / f"{mp4.stem}.srt"
         if src_srt.exists():
             dest_srt = reels_dir / src_srt.name
             if not dest_srt.exists() or src_srt.stat().st_mtime > dest_srt.stat().st_mtime:
                 shutil.copy2(src_srt, dest_srt)
+
+    photos_src_dir = export_dir / "photos"
+    if photos_src_dir.is_dir():
+        for img in sorted(photos_src_dir.iterdir()):
+            if not img.is_file() or img.name.startswith("_test_") or not is_photo_filename(img.name):
+                continue
+            if img.name in ignored:
+                continue
+            if only_filenames is not None and img.name not in only_filenames:
+                continue
+            dest_img = reels_dir / "photos" / img.name
+            if not dest_img.exists() or img.stat().st_mtime > dest_img.stat().st_mtime:
+                shutil.copy2(img, dest_img)
+                copied.append(img.name)
 
     return copied
 
@@ -658,6 +695,74 @@ def publish_container(config: InstagramConfig, container_id: str) -> str:
     return str(media_id)
 
 
+def create_photo_container(
+    config: InstagramConfig,
+    *,
+    image_url: str,
+    caption: str = "",
+) -> str:
+    """Create an Instagram Feed Photo media container from a public/signed HTTPS image_url."""
+    url = f"https://graph.facebook.com/{config.api_version}/{config.ig_user_id}/media"
+    payload = _graph_request(
+        "POST",
+        url,
+        params={
+            "image_url": image_url,
+            "caption": caption,
+            "access_token": config.access_token,
+        },
+        data=b"",
+    )
+    container_id = payload.get("id")
+    if not container_id:
+        raise InstagramPublishError(f"Unexpected photo container response: {payload}")
+    return str(container_id)
+
+
+def publish_photo(
+    image_path: Path,
+    *,
+    image_url: str | None = None,
+    caption: str = "",
+    caption_source: str = "manual",
+    dry_run: bool = False,
+    config: InstagramConfig | None = None,
+) -> PublishResult:
+    """Publish a single photo post to Instagram via Graph API image_url."""
+    cfg = config or InstagramConfig.from_env()
+    src = Path(image_path)
+
+    if dry_run:
+        info = get_account_info(cfg)
+        return PublishResult(
+            media_id=f"DRY_RUN:{info.get('username', cfg.ig_user_id)}",
+            container_id="DRY_RUN",
+            video_path=str(src),
+            caption=caption,
+            srt_path="",
+            caption_source=caption_source,
+            dry_run=True,
+        )
+
+    if not image_url:
+        raise InstagramPublishError(
+            f"Signed Release CDN image_url missing for photo '{src.name}'. Ensure it was synced to reels-media Release."
+        )
+
+    container_id = create_photo_container(cfg, image_url=image_url, caption=caption)
+    wait_for_container(cfg, container_id, poll_interval=3.0, max_wait_seconds=120.0)
+    media_id = publish_container(cfg, container_id)
+    return PublishResult(
+        media_id=media_id,
+        container_id=container_id,
+        video_path=str(src),
+        caption=caption,
+        srt_path="",
+        caption_source=caption_source,
+        dry_run=False,
+    )
+
+
 def publish_reel(
     video_path: Path,
     *,
@@ -796,6 +901,12 @@ def load_queue_state(state_path: Path = QUEUE_STATE_PATH) -> dict[str, Any]:
         "global_auto_post_pending": False,
         "auto_pick_daily": False,
         "auto_approve_picked": False,
+        "videos_per_day": 1,
+        "photos_per_day": 1,
+        "daily_pick_limit": 15,
+        "photo_daily_pick_limit": 50,
+        "max_stacked_queue": 100,
+        "max_stacked_photos": 200,
         "away_dates": [],
         "ignored_files": [],
         "items": [],
@@ -849,31 +960,48 @@ def prepare_ig_queue(
 
     now_dt = datetime.now(timezone.utc)
     added_idx = 0
-    if ordered_filenames:
-        ordered_paths = [reels_dir / Path(n).name for n in ordered_filenames if (reels_dir / Path(n).name).exists()]
-        seen_ordered = {p.name for p in ordered_paths}
-        candidate_mp4s = ordered_paths + [p for p in sorted(reels_dir.glob("*.mp4")) if p.name not in seen_ordered]
-    else:
-        candidate_mp4s = sorted(reels_dir.glob("*.mp4"))
-        candidate_mp4s.sort(key=lambda p: (p.stat().st_mtime, p.name))
 
-    for mp4 in candidate_mp4s:
-        if mp4.name in existing_by_name:
-            item = existing_by_name[mp4.name]
-            item["video_path"] = mp4.name
+    local_videos: list[Path] = list(sorted(reels_dir.glob("*.mp4")))
+    local_photos: list[Path] = (
+        [p for p in sorted((reels_dir / "photos").iterdir()) if p.is_file() and is_photo_filename(p.name)]
+        if (reels_dir / "photos").is_dir()
+        else []
+    )
+    all_local_media = local_videos + local_photos
+
+    if ordered_filenames:
+        by_name = {p.name: p for p in all_local_media}
+        ordered_paths = [by_name[Path(n).name] for n in ordered_filenames if Path(n).name in by_name]
+        seen_ordered = {p.name for p in ordered_paths}
+        candidate_media = ordered_paths + [p for p in all_local_media if p.name not in seen_ordered]
+    else:
+        candidate_media = list(all_local_media)
+        candidate_media.sort(key=lambda p: (p.stat().st_mtime, p.name))
+
+    for media in candidate_media:
+        is_photo = is_photo_filename(media.name)
+        rel_media_path = f"photos/{media.name}" if is_photo else media.name
+        if media.name in existing_by_name:
+            item = existing_by_name[media.name]
+            item["media_type"] = "photo" if is_photo else "video"
+            item["video_path"] = rel_media_path
+            if is_photo:
+                item["image_path"] = rel_media_path
             if item.get("srt_path"):
                 item["srt_path"] = Path(item["srt_path"]).name
             continue
-        if only_filenames is not None and mp4.name not in only_filenames:
+        if only_filenames is not None and media.name not in only_filenames:
             continue
 
-        if mp4.name in published_by_name:
-            pub = published_by_name[mp4.name]
+        if media.name in published_by_name:
+            pub = published_by_name[media.name]
             cap = pub.get("caption", "")
             state["items"].append(
                 {
-                    "filename": mp4.name,
-                    "video_path": mp4.name,
+                    "filename": media.name,
+                    "media_type": "photo" if is_photo else "video",
+                    "video_path": rel_media_path,
+                    **({"image_path": rel_media_path} if is_photo else {}),
                     "srt_path": Path(pub["srt_name"]).name if pub.get("srt_name") else "",
                     "caption": cap,
                     "tags": extract_hashtags(cap),
@@ -890,14 +1018,14 @@ def prepare_ig_queue(
 
         if generate_captions:
             caption, srt_path, caption_source = resolve_caption_for_reel(
-                mp4,
+                media,
                 aiinst_config=aiinst_config,
                 export_dir=export_dir,
                 reels_dir=reels_dir,
             )
         else:
-            srt_path = find_matching_srt(mp4, export_dir=export_dir, reels_dir=reels_dir)
-            caption = _build_default_caption(mp4)
+            srt_path = None if is_photo else find_matching_srt(media, export_dir=export_dir, reels_dir=reels_dir)
+            caption = _build_default_caption(media)
             caption_source = "fallback"
 
         init_status = "auto_post" if auto_approve else "pending"
@@ -907,8 +1035,10 @@ def prepare_ig_queue(
 
         state["items"].append(
             {
-                "filename": mp4.name,
-                "video_path": mp4.name,
+                "filename": media.name,
+                "media_type": "photo" if is_photo else "video",
+                "video_path": rel_media_path,
+                **({"image_path": rel_media_path} if is_photo else {}),
                 "srt_path": srt_path.name if srt_path else "",
                 "caption": caption,
                 "tags": extract_hashtags(caption),
@@ -1091,6 +1221,133 @@ def has_posted_today_pkt(
     return False
 
 
+def select_due_items_today(
+    state: dict[str, Any],
+    *,
+    reels_dir: Path = REELS_HOME,
+    now_utc: datetime | None = None,
+    target_filename: str = "",
+    dry_run: bool = False,
+) -> list[dict[str, Any]]:
+    """Select all due IG videos + photos sequentially (explicit targets, date-pinned batches, or daily N/day quotas)."""
+    ref = now_utc or datetime.now(timezone.utc)
+    ref_pkt = ref.astimezone(PKT_TZ)
+    today_pkt = ref_pkt.strftime("%Y-%m-%d")
+    now_mins = ref_pkt.hour * 60 + ref_pkt.minute
+    unattended = is_unattended_day(state, now_utc=ref)
+    has_gh_release = bool(os.getenv("GITHUB_REPOSITORY") and (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")))
+
+    def _is_available(item: dict[str, Any]) -> bool:
+        if has_gh_release:
+            return True
+        rel = item.get("image_path") or item.get("video_path") or item["filename"]
+        p1 = reels_dir / rel
+        p2 = reels_dir / Path(rel).name
+        return p1.exists() or p2.exists()
+
+    def _parse_hhmm_mins(raw: Any, fallback: str = "19:00") -> int:
+        s = str(raw or "").strip() or fallback
+        m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", s)
+        if not m:
+            s = fallback
+            m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", s)
+        return (int(m.group(1)) * 60 + int(m.group(2))) if m else 19 * 60
+
+    items = state.get("items", [])
+
+    if target_filename.strip():
+        requested = [t.strip() for t in target_filename.split(",") if t.strip()]
+        by_name = {item.get("filename"): item for item in items if item.get("filename")}
+        out: list[dict[str, Any]] = []
+        for req_name in requested:
+            it = by_name.get(req_name)
+            if not it or it.get("status") in ("uploading", "uploaded", "published", "posted"):
+                continue
+            if _is_available(it):
+                out.append(it)
+        return out
+
+    default_time = str(state.get("schedule_time_pkt") or "19:00")
+    pinned_due: list[tuple[int, str, int, dict[str, Any]]] = []
+    for idx, item in enumerate(items):
+        status = item.get("status", "pending")
+        if status in ("uploading", "uploaded", "published", "posted", "rejected"):
+            continue
+        if item.get("scheduled_date_pkt") != today_pkt:
+            continue
+        if status not in ("approved", "auto_post") and not (status == "pending" and unattended):
+            continue
+        if not _is_available(item):
+            continue
+        due_mins = _parse_hhmm_mins(item.get("scheduled_time_pkt"), default_time)
+        delta = (now_mins - due_mins) % 1440
+        if dry_run or (now_mins >= due_mins and delta <= 180):
+            seq = int(item.get("sequence_order") or idx + 1)
+            sort_ts = item.get("approved_at_utc") or item.get("picked_at_utc") or ""
+            pinned_due.append((seq, sort_ts, idx, item))
+
+    pinned_due.sort(key=lambda t: (t[0], t[1], t[2]))
+    selected: list[dict[str, Any]] = [t[3] for t in pinned_due]
+    selected_names = {i.get("filename") for i in selected}
+
+    default_mins = _parse_hhmm_mins(default_time, "19:00")
+    in_regular_window = dry_run or (now_mins >= default_mins and ((now_mins - default_mins) % 1440) <= 180)
+    if in_regular_window:
+        def _posted_regular_today(it: dict[str, Any]) -> bool:
+            if it.get("scheduled_date_pkt"):
+                return False
+            if it.get("status") not in ("uploaded", "published", "posted"):
+                return False
+            ts = it.get("uploaded_at_utc") or it.get("published_at_utc") or ""
+            if not ts:
+                return False
+            try:
+                dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+                return dt.astimezone(PKT_TZ).strftime("%Y-%m-%d") == today_pkt
+            except ValueError:
+                return False
+
+        videos_per_day = max(1, min(10, int(state.get("videos_per_day") or 1)))
+        photos_raw = state.get("photos_per_day")
+        photos_per_day = max(0, min(25, int(photos_raw) if photos_raw is not None else 1))
+
+        posted_reg_videos = sum(1 for it in items if not is_photo_item(it) and _posted_regular_today(it))
+        posted_reg_photos = sum(1 for it in items if is_photo_item(it) and _posted_regular_today(it))
+
+        rem_videos = max(0, videos_per_day - posted_reg_videos)
+        rem_photos = max(0, photos_per_day - posted_reg_photos)
+
+        def _eligible_regular(is_photo_target: bool) -> list[dict[str, Any]]:
+            explicit_cands: list[tuple[str, int, dict[str, Any]]] = []
+            pending_cands: list[tuple[str, int, dict[str, Any]]] = []
+            for idx, item in enumerate(items):
+                if item.get("filename") in selected_names or item.get("scheduled_date_pkt"):
+                    continue
+                if is_photo_item(item) != is_photo_target:
+                    continue
+                status = item.get("status", "pending")
+                if status in ("uploading", "uploaded", "published", "posted", "rejected"):
+                    continue
+                if not _is_available(item):
+                    continue
+                if status in ("approved", "auto_post"):
+                    sort_key = item.get("approved_at_utc") or item.get("picked_at_utc") or ""
+                    explicit_cands.append((sort_key, idx, item))
+                elif status == "pending" and unattended:
+                    sort_key = item.get("picked_at_utc") or ""
+                    pending_cands.append((sort_key, idx, item))
+            explicit_cands.sort(key=lambda t: (t[0], t[1]))
+            pending_cands.sort(key=lambda t: (t[0], t[1]))
+            return [t[2] for t in explicit_cands] + [t[2] for t in pending_cands]
+
+        if rem_videos > 0:
+            selected.extend(_eligible_regular(False)[:rem_videos])
+        if rem_photos > 0:
+            selected.extend(_eligible_regular(True)[:rem_photos])
+
+    return selected
+
+
 def select_next_publishable_item(
     state: dict[str, Any],
     *,
@@ -1098,38 +1355,15 @@ def select_next_publishable_item(
     now_utc: datetime | None = None,
     target_filename: str = "",
 ) -> dict[str, Any] | None:
-    """Pick the next Reel eligible to publish right now, ordered by approved_at_utc (1 per day)."""
-    unattended = is_unattended_day(state, now_utc=now_utc)
-    has_gh_release = bool(os.getenv("GITHUB_REPOSITORY") and (os.getenv("GITHUB_TOKEN") or os.getenv("GH_TOKEN")))
-
-    explicit_candidates: list[tuple[str, int, dict[str, Any]]] = []
-    pending_candidates: list[tuple[str, int, dict[str, Any]]] = []
-
-    for idx, item in enumerate(state.get("items", [])):
-        if target_filename and item.get("filename") != target_filename:
-            continue
-        status = item.get("status", "pending")
-        if status in ("uploading", "uploaded", "published", "posted", "rejected"):
-            continue
-        video_path = reels_dir / Path(item.get("video_path") or item["filename"]).name
-        if not video_path.exists() and not has_gh_release:
-            continue
-        if target_filename:
-            return item
-        if status in ("approved", "auto_post"):
-            sort_key = item.get("approved_at_utc") or item.get("picked_at_utc") or ""
-            explicit_candidates.append((sort_key, idx, item))
-        elif status == "pending" and unattended:
-            sort_key = item.get("picked_at_utc") or ""
-            pending_candidates.append((sort_key, idx, item))
-
-    if explicit_candidates:
-        explicit_candidates.sort(key=lambda t: (t[0], t[1]))
-        return explicit_candidates[0][2]
-    if pending_candidates:
-        pending_candidates.sort(key=lambda t: (t[0], t[1]))
-        return pending_candidates[0][2]
-    return None
+    """Compatibility helper returning the first due item from select_due_items_today."""
+    due = select_due_items_today(
+        state,
+        reels_dir=reels_dir,
+        now_utc=now_utc,
+        target_filename=target_filename,
+        dry_run=True,
+    )
+    return due[0] if due else None
 
 
 def _git_push_state_update(reels_dir: Path, message: str) -> None:
@@ -1145,6 +1379,143 @@ def _git_push_state_update(reels_dir: Path, message: str) -> None:
         subprocess.run(["git", "push", "origin", "main"], cwd=reels_dir, capture_output=True)
 
 
+def publish_due_from_queue(
+    *,
+    dry_run: bool = False,
+    sync_from_export: bool = False,
+    export_dir: Path | None = None,
+    reels_dir: Path = REELS_HOME,
+    state_path: Path = QUEUE_STATE_PATH,
+    log_path: Path = PUBLISHED_LOG_PATH,
+    config: InstagramConfig | None = None,
+    aiinst_config: AiinstConfig | None = None,
+    now_utc: datetime | None = None,
+    target_filename: str = "",
+) -> list[PublishResult]:
+    """Sync new media, select all due Videos + Photos for this slot, and publish sequentially."""
+    state = prepare_ig_queue(
+        sync_from_export=sync_from_export,
+        generate_captions=True,
+        export_dir=export_dir,
+        reels_dir=reels_dir,
+        state_path=state_path,
+        log_path=log_path,
+        aiinst_config=aiinst_config,
+    )
+
+    due_items = select_due_items_today(
+        state,
+        reels_dir=reels_dir,
+        now_utc=now_utc,
+        target_filename=target_filename,
+        dry_run=dry_run,
+    )
+    if not due_items:
+        return []
+
+    results: list[PublishResult] = []
+    for idx, item in enumerate(due_items):
+        if idx > 0 and not dry_run:
+            time.sleep(4.0)
+
+        photo_mode = is_photo_item(item)
+        asset_name = Path(item.get("image_path") or item.get("video_path") or item["filename"]).name
+        caption = item.get("caption") or _build_default_caption(reels_dir / asset_name)
+        caption_source = item.get("caption_source", "aiinst")
+
+        if not dry_run:
+            item["status"] = "uploading"
+            item["last_error"] = ""
+            save_queue_state(state, state_path)
+            _git_push_state_update(reels_dir, f"chore(ig): uploading {item['filename']} [skip ci]")
+
+        optimized_temp = False
+        media_local_path = reels_dir / (f"photos/{asset_name}" if photo_mode else asset_name)
+        if photo_mode:
+            photo_url = None if dry_run else get_release_asset_cdn_url(asset_name)
+            try:
+                result = publish_photo(
+                    media_local_path,
+                    image_url=photo_url,
+                    caption=caption,
+                    caption_source=caption_source,
+                    dry_run=dry_run,
+                    config=config,
+                )
+            except Exception as exc:
+                if not dry_run:
+                    item["status"] = "upload_failed"
+                    item["last_error"] = str(exc)[:300]
+                    save_queue_state(state, state_path)
+                raise
+        else:
+            video_url = None if dry_run else get_release_asset_cdn_url(asset_name)
+            raw_video_path = media_local_path if video_url else ensure_reel_video_local(asset_name, reels_dir=reels_dir)
+            video_path = raw_video_path
+            if not dry_run and not video_url and raw_video_path.exists():
+                video_path, optimized_temp = prepare_web_optimized_mp4(raw_video_path, max_mb=240.0)
+            raw_srt = item.get("srt_path", "")
+            srt_path = (reels_dir / Path(raw_srt).name) if raw_srt else None
+
+            try:
+                result = publish_reel(
+                    video_path,
+                    caption=caption,
+                    srt_path=srt_path,
+                    caption_source=caption_source,
+                    dry_run=dry_run,
+                    config=config,
+                    video_url=video_url,
+                )
+            except Exception as exc:
+                if not dry_run:
+                    item["status"] = "upload_failed"
+                    item["last_error"] = str(exc)[:300]
+                    save_queue_state(state, state_path)
+                if optimized_temp:
+                    shutil.rmtree(video_path.parent, ignore_errors=True)
+                raise
+            if not dry_run and optimized_temp:
+                shutil.rmtree(video_path.parent, ignore_errors=True)
+
+        if not dry_run:
+            ref_now = datetime.now(timezone.utc)
+            item["status"] = "uploaded"
+            item["media_id"] = result.media_id
+            item["container_id"] = result.container_id
+            item["uploaded_at_utc"] = ref_now.isoformat()
+            item["last_error"] = ""
+
+            if item.get("cross_post_fb"):
+                try:
+                    if photo_mode:
+                        from fb_autoposter import publish_fb_photo_or_text
+
+                        img_for_fb = media_local_path if media_local_path.exists() else None
+                        fb_res = publish_fb_photo_or_text(caption=caption, image_path=img_for_fb, config=config)
+                    else:
+                        from fb_autoposter import publish_fb_reel
+
+                        v_url = get_release_asset_cdn_url(asset_name)
+                        fb_res = publish_fb_reel(
+                            caption=caption,
+                            video_path=media_local_path if not v_url else None,
+                            video_url=v_url,
+                            config=config,
+                        )
+                    item["fb_post_id"] = fb_res.post_id
+                    item["fb_cross_post_error"] = ""
+                except Exception as fb_exc:
+                    item["fb_cross_post_error"] = str(fb_exc)[:250]
+
+            save_queue_state(state, state_path)
+            record_published_reel(result, log_path=log_path, now_utc=ref_now)
+
+        results.append(result)
+
+    return results
+
+
 def publish_next_from_queue(
     *,
     dry_run: bool = False,
@@ -1158,92 +1529,20 @@ def publish_next_from_queue(
     now_utc: datetime | None = None,
     target_filename: str = "",
 ) -> PublishResult | None:
-    """Sync new Reels, obey 1-per-day & approval-order rules, and publish the next eligible Reel."""
-    state = prepare_ig_queue(
+    """Publish due IG item(s) and return the first PublishResult (or None if nothing is due)."""
+    results = publish_due_from_queue(
+        dry_run=dry_run,
         sync_from_export=sync_from_export,
-        generate_captions=True,
         export_dir=export_dir,
         reels_dir=reels_dir,
         state_path=state_path,
         log_path=log_path,
+        config=config,
         aiinst_config=aiinst_config,
-    )
-    if not target_filename and not dry_run and has_posted_today_pkt(log_path, state=state, now_utc=now_utc):
-        return None
-
-    item = select_next_publishable_item(
-        state,
-        reels_dir=reels_dir,
         now_utc=now_utc,
         target_filename=target_filename,
     )
-    if item is None:
-        return None
-
-    fname = item.get("video_path") or item["filename"]
-    video_url = None if dry_run else get_release_asset_cdn_url(fname)
-    raw_video_path = reels_dir / Path(fname).name if video_url else ensure_reel_video_local(fname, reels_dir=reels_dir)
-    optimized_temp = False
-    video_path = raw_video_path
-    if not dry_run and not video_url and raw_video_path.exists():
-        video_path, optimized_temp = prepare_web_optimized_mp4(raw_video_path, max_mb=240.0)
-    raw_srt = item.get("srt_path", "")
-    srt_path = (reels_dir / Path(raw_srt).name) if raw_srt else None
-    caption = item.get("caption") or _build_default_caption(video_path)
-    caption_source = item.get("caption_source", "aiinst")
-
-    if not dry_run:
-        item["status"] = "uploading"
-        item["last_error"] = ""
-        save_queue_state(state, state_path)
-        _git_push_state_update(reels_dir, f"chore(ig): uploading {item['filename']} [skip ci]")
-
-    try:
-        result = publish_reel(
-            video_path,
-            caption=caption,
-            srt_path=srt_path,
-            caption_source=caption_source,
-            dry_run=dry_run,
-            config=config,
-            video_url=video_url,
-        )
-    except Exception as exc:
-        if not dry_run:
-            item["status"] = "upload_failed"
-            item["last_error"] = str(exc)[:300]
-            save_queue_state(state, state_path)
-        raise
-
-    if not dry_run:
-        ref_now = now_utc or datetime.now(timezone.utc)
-        item["status"] = "uploaded"
-        item["media_id"] = result.media_id
-        item["container_id"] = result.container_id
-        item["uploaded_at_utc"] = ref_now.isoformat()
-        item["last_error"] = ""
-
-        # Optional: cross-post Reel to linked Facebook Page when cross_post_fb is true
-        if item.get("cross_post_fb"):
-            try:
-                from fb_autoposter import publish_fb_reel
-
-                fb_res = publish_fb_reel(
-                    caption=caption,
-                    video_path=video_path if not video_url else None,
-                    video_url=video_url,
-                    config=config,
-                )
-                item["fb_post_id"] = fb_res.post_id
-                item["fb_cross_post_error"] = ""
-            except Exception as fb_exc:
-                item["fb_cross_post_error"] = str(fb_exc)[:250]
-
-        save_queue_state(state, state_path)
-        record_published_reel(result, log_path=log_path, now_utc=ref_now)
-    if not dry_run and optimized_temp:
-        shutil.rmtree(video_path.parent, ignore_errors=True)
-    return result
+    return results[0] if results else None
 
 
 if __name__ == "__main__":
@@ -1255,8 +1554,9 @@ if __name__ == "__main__":
         if not ok_win:
             print(win_msg)
             raise SystemExit(0)
-    res = publish_next_from_queue(dry_run=dry, target_filename=target)
-    if res is None:
-        print("No approved/auto-post Reels ready to publish today. Pending items wait for approval.")
+    results = publish_due_from_queue(dry_run=dry, target_filename=target)
+    if not results:
+        print("No approved/auto-post Videos or Photos ready for this slot. Pending items wait for approval.")
     else:
-        print(f"{'DRY RUN OK' if res.dry_run else 'PUBLISHED'}: {Path(res.video_path).name} -> {res.media_id}")
+        for res in results:
+            print(f"{'DRY RUN OK' if res.dry_run else 'PUBLISHED'}: {Path(res.video_path).name} -> {res.media_id}")

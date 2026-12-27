@@ -98,7 +98,10 @@ Whenever your laptop watcher picks up a newly uploaded `.mp4` video (from `WATCH
 
 ## Rolling Buffer & Offline Laptop Behavior (15 or 30/Day, Max 100 Stack)
 Once setup is complete, you only ever **drop videos into your chosen folder**:
-- **Rolling Daily Buffer (Default — Configurable `15` or `30` / day inside PWA):** Whenever your laptop is ON, the watcher scans silently every 30s and syncs **up to 15 (or 30) new `.mp4` videos per PKT day** (in clean 5-video upload batches, strictly **FIFO in the exact order added**) up to a **100-video max active stack** on GitHub Releases + PWA.
+- **Rolling Daily Buffer (Default — Configurable inside PWA):**
+  - **Videos Folder (`Export/videos/` or `Export/*.mp4`):** Up to **15 (or 30) videos/day** (max **100** stacked active videos), strictly FIFO.
+  - **Photos Folder (`Export/photos/` or Upload inside PWA):** Up to **50 photos/day** (max **200** stacked active photos), strictly FIFO.
+  - **Flexible Daily Mix (`Videos/Day + Photos/Day`):** Combine e.g. `1 video + 3 photos/day` or `2 photos/day`, filter by weekday (`Mon`..`Sun`) & exact time, or multi-select any items to schedule sequentially on a chosen date inside **[Omni Group AI](https://omni-group-ai.vercel.app)**.
 - **What if the laptop shuts off mid-day (e.g. after pushing only 7 out of 15)?**
   - Every committed video is tracked directly in `ig_queue_state.json`. If you turn your laptop back on **the same day**, it sees 7 uploaded today and pushes only the remaining **8 (`#8..#15`)** to complete Monday's 15. If it stays off until **Tuesday**, it starts cleanly at **`#8`** and pushes up to 15 (`#8..#22`) — **zero videos skipped, zero duplicates**.
 - **Laptop Turned OFF for 2–3 Days?** All buffered videos synced while your laptop was on remain stored on GitHub Release `reels-media` and visible in the PWA. GitHub Actions continues publishing **1 Reel/day (7:00 PM PKT)** even while your laptop is completely OFF! When the stacked queue drops below 100, turning the laptop back on picks the next batch automatically.
