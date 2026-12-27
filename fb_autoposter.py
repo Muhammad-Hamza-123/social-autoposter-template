@@ -30,6 +30,7 @@ from ig_autoposter import (
     _graph_request,
     extract_hashtags,
     find_matching_srt,
+    is_within_schedule_window_pkt,
     parse_srt_to_transcript,
 )
 
@@ -1320,6 +1321,16 @@ if __name__ == "__main__":
     else:
         dry = os.getenv("DRY_RUN", "false").lower() == "true"
         tid = os.getenv("TARGET_POST_ID", "").strip()
+        if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not dry and not tid:
+            cur_state = load_fb_queue_state()
+            ok_win, win_msg = is_within_schedule_window_pkt(
+                cur_state.get("schedule_time_pkt"),
+                default_hhmm="19:05",
+                window_minutes=180,
+            )
+            if not ok_win:
+                print(win_msg)
+                raise SystemExit(0)
         out = publish_next_fb_post(dry_run=dry, target_id=tid)
         if out is None:
             print("No approved/auto-post Facebook posts ready today.")

@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -300,6 +301,164 @@ def sync_export_to_ig_reels(
     return copied
 
 
+def is_within_schedule_window_pkt(
+    schedule_time_pkt: str | None,
+    *,
+    default_hhmm: str = "19:00",
+    window_minutes: int = 180,
+    now_utc: datetime | None = None,
+) -> tuple[bool, str]:
+    """Return True if current PKT time is within [sched, sched + window_minutes)."""
+    raw = (schedule_time_pkt or "").strip() or default_hhmm
+    m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", raw)
+    if not m:
+        raw = default_hhmm
+        m = re.match(r"^([01]\d|2[0-3]):([0-5]\d)$", raw)
+    sched_mins = int(m.group(1)) * 60 + int(m.group(2)) if m else 19 * 60
+    ref = (now_utc or datetime.now(timezone.utc)).astimezone(PKT_TZ)
+    now_mins = ref.hour * 60 + ref.minute
+    delta = (now_mins - sched_mins) % 1440
+    if delta > window_minutes:
+        return (
+            False,
+            f"Skipped delayed GitHub schedule cron ({ref.strftime('%H:%M')} PKT is {delta}m past {raw} PKT; Vercel scheduler owns exact slot).",
+        )
+    return True, f"Within PKT schedule window ({ref.strftime('%H:%M')} PKT vs {raw} PKT)."
+
+
+def _probe_video_duration(video_path: Path) -> float:
+    """Return video duration in seconds via ffprobe/ffmpeg, or 60.0 fallback."""
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        proc = subprocess.run(
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(video_path),
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW,
+        )
+        if proc.returncode == 0:
+            try:
+                val = float(proc.stdout.strip())
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return 60.0
+
+
+def prepare_web_optimized_mp4(
+    src_path: Path,
+    *,
+    max_mb: float = 240.0,
+    work_dir: Path | None = None,
+) -> tuple[Path, bool]:
+    """Compress >max_mb MP4s cleanly to 1080p H.264 (<300MB Meta Reels limit); returns (path, is_temp)."""
+    if not src_path.exists():
+        return src_path, False
+    max_bytes = int(max_mb * 1024 * 1024)
+    src_size = src_path.stat().st_size
+    if src_size <= max_bytes:
+        return src_path, False
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        if src_size > 295 * 1024 * 1024:
+            raise InstagramPublishError(
+                f"{src_path.name} is {src_size / (1024 * 1024):.1f} MB (>300 MB Meta limit) and ffmpeg is unavailable to compress it."
+            )
+        return src_path, False
+
+    out_dir = work_dir or Path(tempfile.mkdtemp(prefix="ig_opt_"))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / src_path.name
+    dur = _probe_video_duration(src_path)
+    audio_bps = 160_000
+    total_target_bps = int((max_bytes * 8 * 0.88) / max(dur, 1.0))
+    video_bps = max(1_500_000, min(14_000_000, total_target_bps - audio_bps))
+
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(src_path),
+        "-vf",
+        "scale=w='min(1080,iw)':h=-2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "veryfast",
+        "-crf",
+        "21",
+        "-maxrate",
+        str(video_bps),
+        "-bufsize",
+        str(video_bps * 2),
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "160k",
+        "-movflags",
+        "+faststart",
+        str(out_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, creationflags=_NO_WINDOW)
+    if proc.returncode != 0 or not out_path.exists():
+        if src_size > 295 * 1024 * 1024:
+            raise InstagramPublishError(f"FFmpeg optimization failed for {src_path.name}: {proc.stderr[-300:]}")
+        return src_path, False
+
+    if out_path.stat().st_size > 290 * 1024 * 1024:
+        strict_bps = max(1_000_000, int(video_bps * 0.68))
+        out_path2 = out_dir / f"strict_{src_path.name}"
+        proc2 = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(src_path),
+                "-vf",
+                "scale=w='min(1080,iw)':h=-2",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "25",
+                "-maxrate",
+                str(strict_bps),
+                "-bufsize",
+                str(strict_bps * 2),
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-movflags",
+                "+faststart",
+                str(out_path2),
+            ],
+            capture_output=True,
+            text=True,
+            creationflags=_NO_WINDOW,
+        )
+        if proc2.returncode == 0 and out_path2.exists():
+            out_path2.replace(out_path)
+
+    return out_path, True
+
+
 def sync_cloud_repo(
     mp4_files: list[Path] | None = None,
     *,
@@ -307,7 +466,7 @@ def sync_cloud_repo(
     repo: str = "",
     release_tag: str = DEFAULT_RELEASE_TAG,
 ) -> dict[str, Any]:
-    """Upload new MP4s to GitHub Release and push lightweight queue/SRT changes to GitHub."""
+    """Upload new MP4s to GitHub Release (auto-optimizing >240MB videos) and push lightweight queue/SRT changes to GitHub."""
     if not repo:
         repo = os.getenv("GITHUB_REPOSITORY", "").strip()
     targets = mp4_files if mp4_files is not None else sorted(reels_dir.glob("*.mp4"))
@@ -315,16 +474,21 @@ def sync_cloud_repo(
     for mp4 in targets:
         if not mp4.exists():
             continue
-        proc = subprocess.run(
-            ["gh", "release", "upload", release_tag, str(mp4), "--clobber", "-R", repo],
-            cwd=reels_dir,
-            capture_output=True,
-            text=True,
-            creationflags=_NO_WINDOW,
-        )
-        if proc.returncode != 0:
-            raise InstagramPublishError(f"Release upload failed for {mp4.name}: {(proc.stderr or proc.stdout).strip()}")
-        uploaded.append(mp4.name)
+        upload_src, is_temp = prepare_web_optimized_mp4(mp4, max_mb=240.0)
+        try:
+            proc = subprocess.run(
+                ["gh", "release", "upload", release_tag, str(upload_src), "--clobber", "-R", repo],
+                cwd=reels_dir,
+                capture_output=True,
+                text=True,
+                creationflags=_NO_WINDOW,
+            )
+            if proc.returncode != 0:
+                raise InstagramPublishError(f"Release upload failed for {mp4.name}: {(proc.stderr or proc.stdout).strip()}")
+            uploaded.append(mp4.name)
+        finally:
+            if is_temp:
+                shutil.rmtree(upload_src.parent, ignore_errors=True)
 
     subprocess.run(["git", "add", "."], cwd=reels_dir, capture_output=True, text=True, creationflags=_NO_WINDOW)
     commit_proc = subprocess.run(
@@ -829,6 +993,8 @@ def get_release_asset_cdn_url(filename: str) -> str | None:
         asset = next((a for a in rel.get("assets", []) if a.get("name") == target_name), None)
         if not asset:
             return None
+        if int(asset.get("size") or 0) > 295 * 1024 * 1024:
+            return None
 
         opener = urllib.request.build_opener(_NoRedirectHandler())
         cdn_req = urllib.request.Request(
@@ -1016,7 +1182,11 @@ def publish_next_from_queue(
 
     fname = item.get("video_path") or item["filename"]
     video_url = None if dry_run else get_release_asset_cdn_url(fname)
-    video_path = reels_dir / Path(fname).name if video_url else ensure_reel_video_local(fname, reels_dir=reels_dir)
+    raw_video_path = reels_dir / Path(fname).name if video_url else ensure_reel_video_local(fname, reels_dir=reels_dir)
+    optimized_temp = False
+    video_path = raw_video_path
+    if not dry_run and not video_url and raw_video_path.exists():
+        video_path, optimized_temp = prepare_web_optimized_mp4(raw_video_path, max_mb=240.0)
     raw_srt = item.get("srt_path", "")
     srt_path = (reels_dir / Path(raw_srt).name) if raw_srt else None
     caption = item.get("caption") or _build_default_caption(video_path)
@@ -1071,12 +1241,20 @@ def publish_next_from_queue(
 
         save_queue_state(state, state_path)
         record_published_reel(result, log_path=log_path, now_utc=ref_now)
+    if not dry_run and optimized_temp:
+        shutil.rmtree(video_path.parent, ignore_errors=True)
     return result
 
 
 if __name__ == "__main__":
     dry = os.getenv("DRY_RUN", "false").lower() == "true"
     target = os.getenv("TARGET_FILENAME", "").strip()
+    if os.getenv("GITHUB_EVENT_NAME") == "schedule" and not dry and not target:
+        cur_state = load_queue_state()
+        ok_win, win_msg = is_within_schedule_window_pkt(cur_state.get("schedule_time_pkt"), default_hhmm="19:00", window_minutes=180)
+        if not ok_win:
+            print(win_msg)
+            raise SystemExit(0)
     res = publish_next_from_queue(dry_run=dry, target_filename=target)
     if res is None:
         print("No approved/auto-post Reels ready to publish today. Pending items wait for approval.")

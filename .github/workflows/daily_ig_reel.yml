@@ -35,6 +35,9 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Ensure FFmpeg is available for >300MB Reel optimization
+        run: command -v ffmpeg >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+
       - name: Check queue, download approved MP4 from Release & publish
         env:
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
