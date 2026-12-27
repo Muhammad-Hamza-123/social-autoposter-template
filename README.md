@@ -1,11 +1,11 @@
 # Social Autoposter Template (Instagram Reels + Facebook Page)
 
-Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **GitHub Actions**, **AIINST** (`aiinst.dev`), **Pollinations** (`zimage`), and the **[Omni Group AI PWA](https://omni-group-ai.vercel.app)** — with **zero Vercel video bandwidth** and **zero Meta Business Verification**.
+Automated daily **Instagram Reels & Photos** + **Facebook Page** publishing powered by **GitHub Actions**, **AIINST** (`aiinst.dev`), **Pollinations** (`zimage`), and **[AutopilotHQ](https://autopilothq.vercel.app)** — with **zero Vercel video bandwidth** and **zero Meta Business Verification**.
 
 ---
 
 ## Architecture Overview
-- **Zero-Cost Cloud Scheduling:** Triggered accurately every 15 minutes at your chosen PKT posting time (default **7:00 PM PKT** Reels / **7:05 PM PKT** Facebook Page, editable anytime inside **Omni Group AI**) — even when your laptop is turned off.
+- **Zero-Cost Cloud Scheduling:** Triggered accurately every 15 minutes at your chosen PKT posting time (default **7:00 PM PKT** Instagram / **7:05 PM PKT** Facebook Page, editable anytime inside **AutopilotHQ**) — even when your laptop is turned off.
 - **Zero Vercel Bandwidth for Videos:** Your laptop uploads `.mp4` Reels directly to your private repo's **`reels-media` GitHub Release**, and the PWA streams directly via GitHub CDN redirect.
 - **Large Video Safe (`> 240 MB` / `> 500 MB`):** Videos larger than 240 MB are automatically compressed to clean 1080p H.264 (`< 300 MB` Meta Reels limit) via FFmpeg before Meta ingestion while keeping your original file untouched locally.
 - **Smart Daily Sync:** If no Facebook post was created manually for the day, **Auto-Generate Daily** drafts one from today's Reel `.srt` transcript (or video title) for your mobile review.
@@ -58,9 +58,9 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 ## Step 3: Where to Put Your GitHub Token, Repo & Meta Token (`⚙ Repo Setup`)
 1. **Create a GitHub Personal Access Token**:
    - Go to [github.com/settings/tokens/new](https://github.com/settings/tokens/new) (**Tokens (classic)**), check **`repo`** and **`workflow`**, click **Generate token**, and copy `ghp_...`.
-2. **Sign Up in [Omni Group AI PWA](https://omni-group-ai.vercel.app)**:
-   - Open **[https://omni-group-ai.vercel.app](https://omni-group-ai.vercel.app)** -> tap **Create Account** -> enter your Name + a **strong unique 6–12 digit PIN** (no sequential/repeated PINs like `123456` or `111111`) -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
-3. **Open `⚙ Repo Setup` (top bar / sidebar of Omni Group AI) — Exact Fields to Fill**:
+2. **Sign Up in [AutopilotHQ PWA](https://autopilothq.vercel.app)**:
+   - Open **[https://autopilothq.vercel.app](https://autopilothq.vercel.app)** -> tap **Create Account** -> enter your Name + a **strong unique 6–12 digit PIN** (no sequential/repeated PINs like `123456` or `111111`) -> choose **Instagram & Facebook Autoposter** -> wait for Admin approval.
+3. **Open `⚙ Repo Setup` (top bar / sidebar of AutopilotHQ) — Exact Fields to Fill**:
    - **`Your Private GitHub Repository`**: paste `yourusername/your-cloned-repo`
    - **`GitHub Personal Access Token`**: paste your `ghp_...` token *(stored safely in backend + used to push encrypted Actions Secrets into `Repo Settings -> Secrets -> Actions` automatically)*
    - **`Meta Long-Lived Access Token`**: paste your 60-day **`EAA...`** token from Step 2.8
@@ -81,15 +81,15 @@ Automated daily **Instagram Reels** + **Facebook Page** publishing powered by **
 Whenever your laptop watcher picks up a newly uploaded `.mp4` video (from `WATCH_EXPORT_DIR`):
 1. **With `.srt` transcript:** The spoken subtitles are sent to your **AIINST** copywriter agent (if configured) to write a scroll-stopping hook, concise summary, CTA, and 6–8 targeted `#hashtags`.
 2. **Without `.srt` transcript:** Automation still runs 100% normally — captions & `#hashtags` are generated cleanly from the `.mp4` filename/title and your brand details (via AIINST if connected, or a ready-to-post fallback template).
-3. **Full Edit Control in PWA:** Inside the **Reels** and **Facebook** tabs of **[Omni Group AI](https://omni-group-ai.vercel.app)**, you can edit any caption, add/remove `#hashtag` pills, or tap **Regenerate AI** before approving.
+3. **Full Edit Control in PWA:** Inside the **Instagram** and **Facebook** tabs of **[AutopilotHQ](https://autopilothq.vercel.app)**, you can edit any caption, add/remove `#hashtag` pills, or tap **Regenerate AI** before approving.
 
 ### Optional Add-Ons (Enable Whenever Needed)
 - **AIINST (`aiinst.dev` — Smart AI Copy & FB Post Writer):** Sign into **aiinst.dev** -> create **2 Instances**:
-  - **Instance 1 (`AIINST_INSTANCE_ID` — Instagram Reels Caption Agent):**
-    > *"You are a viral social media copywriter. Given a Reel topic or spoken SRT transcript, write: (1) a scroll-stopping hook on line 1, (2) 2-3 concise lines explaining what was built and why it matters, (3) a clear CTA, and (4) 6-8 targeted hashtags. Output ONLY the final caption."*
+  - **Instance 1 (`AIINST_INSTANCE_ID` — Instagram Caption Agent):**
+    > *"You are a viral social media copywriter. Never copy or paraphrase spoken SRT voiceover lines — viewers already hear the audio. Treat the SRT strictly as hidden context and write a fresh companion caption: (1) a brand-new curiosity/contrarian hook on line 1, (2) 2-3 save-worthy builder insights in fresh words, (3) an original comment CTA, and (4) 6-8 targeted hashtags. Output ONLY the final caption."*
   - **Instance 2 (`AIINST_FB_INSTANCE_ID` — Facebook Post Generator):**
     > *"You are a content strategist. Output STRICT JSON `{category, headline, subheadline, bullets, image_prompt, caption}` for an educational social post card."*
-  - Paste your Server API Key (`sk_live_...`) + both `inst_...` IDs in **Omni Group AI -> `⚙ Repo Setup` -> Optional: AI & Image Keys**.
+  - Paste your Server API Key (`sk_live_...`) + both `inst_...` IDs in **AutopilotHQ -> `⚙ Repo Setup` -> Optional: AI & Image Keys**.
 - **Pollinations API Key (`pollinations.ai` — Custom AI Visuals for FB Cards):** Optional key if you want custom AI-generated backgrounds on daily Facebook cards (otherwise clean branded educational Pillow cards or your own **Upload Image** photos work without any key).
 - **Custom Posting Time & Away Dates:** Change your daily posting time (`HH:MM PKT`) independently for Instagram and Facebook right inside each tab (`⏰ Schedule · Away`), set unattended **Away Dates**, or toggle **Cross-Post to FB** on any Reel.
 - **500 MB+ / Large Video Auto-Optimization:** If FFmpeg is installed on your system (and automatically on GitHub Actions), any `.mp4` over 240 MB is cleanly compressed under Meta's 300 MB Reels cap before publishing.
@@ -101,7 +101,7 @@ Once setup is complete, you only ever **drop videos into your chosen folder**:
 - **Rolling Daily Buffer (Default — Configurable inside PWA):**
   - **Videos Folder (`Export/videos/` or `Export/*.mp4`):** Up to **15 (or 30) videos/day** (max **100** stacked active videos), strictly FIFO.
   - **Photos Folder (`Export/photos/` or Upload inside PWA):** Up to **50 photos/day** (max **200** stacked active photos), strictly FIFO.
-  - **Flexible Daily Mix (`Videos/Day + Photos/Day`):** Combine e.g. `1 video + 3 photos/day` or `2 photos/day`, filter by weekday (`Mon`..`Sun`) & exact time, or multi-select any items to schedule sequentially on a chosen date inside **[Omni Group AI](https://omni-group-ai.vercel.app)**.
+  - **Flexible Daily Mix (`Videos/Day + Photos/Day`):** Combine e.g. `1 video + 3 photos/day` or `2 photos/day`, filter by weekday (`Mon`..`Sun`) & exact time, or multi-select any items to schedule sequentially on a chosen date inside **[AutopilotHQ](https://autopilothq.vercel.app)**.
 - **What if the laptop shuts off mid-day (e.g. after pushing only 7 out of 15)?**
   - Every committed video is tracked directly in `ig_queue_state.json`. If you turn your laptop back on **the same day**, it sees 7 uploaded today and pushes only the remaining **8 (`#8..#15`)** to complete Monday's 15. If it stays off until **Tuesday**, it starts cleanly at **`#8`** and pushes up to 15 (`#8..#22`) — **zero videos skipped, zero duplicates**.
 - **Laptop Turned OFF for 2–3 Days?** All buffered videos synced while your laptop was on remain stored on GitHub Release `reels-media` and visible in the PWA. GitHub Actions continues publishing **1 Reel/day (7:00 PM PKT)** even while your laptop is completely OFF! When the stacked queue drops below 100, turning the laptop back on picks the next batch automatically.

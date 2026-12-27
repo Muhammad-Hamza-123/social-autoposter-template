@@ -238,16 +238,27 @@ def generate_caption_with_aiinst(
         f"Account: {os.getenv('BRAND_HANDLE', '@yourbrand')} ({os.getenv('BRAND_NAME', 'Your Brand')})",
     ]
     if transcript:
-        prompt_parts.append(f"Spoken SRT transcript:\n{transcript}")
+        prompt_parts.append(
+            f"Spoken voiceover transcript (CONTEXT ONLY — DO NOT repeat or paraphrase these sentences):\n{transcript}"
+        )
     elif kind == "photo":
         prompt_parts.append(f"Photo topic: {title}. Write an engaging Instagram post caption from this photo topic.")
     else:
         prompt_parts.append("No SRT transcript provided; craft an engaging caption from the Reel topic.")
-    prompt_parts.append(
-        f"Write an engaging, viral {kind_label} caption with a strong hook on line 1, "
-        "concise value lines, a clear call-to-action, and 6-8 relevant hashtags. "
-        "Return ONLY the ready-to-post caption text."
-    )
+    if kind == "photo":
+        prompt_parts.append(
+            "Write an engaging Instagram Feed Photo caption with: (1) a fresh scroll-stopping hook on line 1, "
+            "(2) 2-3 concise value takeaways or behind-the-scenes context, (3) a clear comment CTA, and "
+            "(4) 6-8 relevant hashtags. Return ONLY the ready-to-post caption text."
+        )
+    else:
+        prompt_parts.append(
+            "CRITICAL RULE: Viewers already hear the voiceover in the Reel. NEVER copy, quote, or lightly "
+            "reword sentences from the transcript above (especially not its opening hook or closing question). "
+            "Write a fresh companion Instagram Reel caption adding value beyond the audio: (1) a brand-new "
+            "curiosity/contrarian hook on line 1, (2) 2-3 crisp save-worthy builder insights in fresh words, "
+            "(3) an original comment-trigger question, and (4) 6-8 relevant hashtags. Return ONLY the ready-to-post caption text."
+        )
 
     body = json.dumps(
         {
